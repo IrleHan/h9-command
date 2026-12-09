@@ -1,0 +1,25 @@
+# Android / Gradle
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.keystore
+*.jks
+
+# Radio builds & backups
+**/build/
+backups/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.h9hid
+stock-restore.bin
+original-h9_modules.bin
+staged-h9_modules.bin
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
