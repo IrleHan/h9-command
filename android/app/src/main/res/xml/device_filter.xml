@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tidradio TD-H9 USB-C CDC (VID=0x4C4A, PID=0x4155) -->
+    <usb-device vendor-id="19530" product-id="16725" />
+</resources>

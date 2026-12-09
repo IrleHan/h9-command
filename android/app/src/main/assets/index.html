@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <title>H9 Command</title>
+  <link rel="stylesheet" href="vendor/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <button id="btn-conn" class="pill conn-offline" type="button">
+      <span class="dot"></span>
+      <span id="conn-label">OFFLINE</span>
+    </button>
+    <div id="top-vfo">
+      <span id="top-freq">144.80000</span>
+      <span id="top-mod" class="badge">FM</span>
+      <span id="top-tx" class="badge tx-badge hidden">TX</span>
+    </div>
+    <div id="top-right">
+      <span id="top-smeter" class="badge s-badge">S0</span>
+      <button id="btn-gps" class="badge gps-wait" type="button">GPS</button>
+      <button id="btn-settings" class="icon-btn" type="button" title="Settings">&#9881;</button>
+    </div>
+  </header>
+
+  <main id="viewport">
+    <!-- TAB 1: MAP -->
+    <section id="tab-map" class="tab active">
+      <div id="map-canvas"></div>
+      <div class="map-overlay-top">
+        <div class="seg" id="map-layer-seg">
+          <button data-layer="dark" class="active" type="button">Dark</button>
+          <button data-layer="osm" type="button">OSM</button>
+          <button data-layer="topo" type="button">Topo</button>
+          <button data-layer="sat" type="button">Sat</button>
+        </div>
+        <span id="map-count" class="pill small">0 stations</span>
+      </div>
+      <div class="map-overlay-fab">
+        <button id="btn-map-locate" class="fab" type="button" title="Center on My GPS">&#8982;</button>
+        <button id="btn-map-beacon" class="fab accent" type="button" title="Send GPS Beacon">TX</button>
+      </div>
+      <div class="map-hint">Long-press map to drop &amp; TX custom APRS pin</div>
+      <div id="station-sheet" class="sheet hidden"></div>
+    </section>
+
+    <!-- TAB 2: SPECTRUM -->
+    <section id="tab-spec" class="tab">
+      <div class="spec-toolbar">
+        <select id="spec-preset">
+          <option value="14440000,14520000,120">2m APRS (144.4-145.2)</option>
+          <option value="14400000,14600000,160">2m Ham (144-146)</option>
+          <option value="43000000,44000000,200">70cm Ham (430-440)</option>
+          <option value="44600000,44620000,64">PMR446 (446.0-446.2)</option>
+          <option value="11800000,13700000,190">Airband AM (118-137)</option>
+          <option value="16240000,16255000,48">NOAA WX (162.4-162.55)</option>
+        </select>
+        <select id="spec-cmap" title="Waterfall palette">
+          <option value="turbo">Turbo</option>
+          <option value="viridis">Viridis</option>
+          <option value="thermal">Thermal</option>
+        </select>
+        <button id="btn-spec-am" class="mini-btn" type="button">FM</button>
+        <button id="btn-spec-peak" class="mini-btn" type="button">CLR PK</button>
+        <button id="btn-spec-run" class="mini-btn primary" type="button">START</button>
+      </div>
+      <div class="spec-info-row">
+        <span id="spec-tap-readout">Tap spectrum or waterfall to tune</span>
+        <span id="spec-fps">0 sw/s</span>
+      </div>
+      <div class="spec-canvases">
+        <canvas id="cv-spec"></canvas>
+        <canvas id="cv-water"></canvas>
+      </div>
+    </section>
+
+    <!-- TAB 3: RADIO -->
+    <section id="tab-radio" class="tab scroll-tab">
+      <div class="card vfo-card">
+        <div class="vfo-row">
+          <div id="vfo-freq-btn" class="vfo-digits" role="button" tabindex="0">144.80000</div>
+          <div class="vfo-meta">
+            <span class="mhz">MHz</span>
+            <span id="vfo-band-tag" class="badge">2M HAM TX OK</span>
+          </div>
+        </div>
+        <div class="vfo-steps">
+          <button class="step-btn" data-step="-100000" type="button">-1M</button>
+          <button class="step-btn" data-step="-2500" type="button">-25k</button>
+          <button class="step-btn" data-step="-1250" type="button">-12.5k</button>
+          <button class="step-btn" data-step="1250" type="button">+12.5k</button>
+          <button class="step-btn" data-step="2500" type="button">+25k</button>
+          <button class="step-btn" data-step="100000" type="button">+1M</button>
+        </div>
+        <div class="vfo-controls">
+          <button id="btn-radio-mod" class="ctrl-btn" type="button">MODE: FM</button>
+          <button id="btn-radio-spk" class="ctrl-btn" type="button">SPK: MUTE</button>
+          <button id="btn-radio-keypad" class="ctrl-btn" type="button">KEYPAD</button>
+          <button id="btn-radio-savech" class="ctrl-btn accent" type="button">+ SAVE CH</button>
+        </div>
+        <div class="meter-box">
+          <div class="meter-labels">
+            <span id="meter-s-text">S0 (-124 dBm)</span>
+            <span id="meter-tone-badge" class="badge">TONE: NONE</span>
+            <span id="meter-noise-text">NOISE: --</span>
+          </div>
+          <div class="meter-track"><div id="meter-fill" class="meter-fill"></div></div>
+        </div>
+        <button id="btn-ptt" class="ptt-btn" type="button">HOLD TO PTT (BAND SAFE)</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Close Call (Near-Field RF Counter)</span>
+          <div class="row-actions">
+            <select id="catch-band">
+              <option value="0">ALL BANDS</option>
+              <option value="1">VHF</option>
+              <option value="2">UHF</option>
+            </select>
+            <button id="btn-catch" class="mini-btn primary" type="button">CATCH</button>
+          </div>
+        </div>
+        <div id="catch-list" class="list-box compact"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Saved Memory Channels</span>
+          <span id="ch-count" class="muted">0</span>
+        </div>
+        <div id="channel-list" class="list-box"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: APRS -->
+    <section id="tab-aprs" class="tab scroll-tab">
+      <div class="card gps-banner">
+        <div>
+          <div class="gps-banner-title">
+            <span id="aprs-gps-badge" class="badge gps-wait">GPS WAIT</span>
+            <button id="btn-aprs-gps-menu" class="mini-btn" type="button">GPS MENU</button>
+          </div>
+          <div id="aprs-gps-coords" class="muted mono">Waiting for fix...</div>
+        </div>
+        <div class="row-actions">
+          <button id="btn-aprs-listen" class="mini-btn" type="button">RX APRS</button>
+          <button id="btn-aprs-beacon" class="mini-btn primary" type="button">SEND GPS</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>APRS TX Route &amp; aprs.fi Upload</span>
+          <label class="inline-chk"><input id="chk-auto-igate" type="checkbox" /> Auto-IGate RF</label>
+        </div>
+        <div class="seg full-seg" id="aprs-route-seg">
+          <button data-route="RF" class="active" type="button">RF (Telsiz)</button>
+          <button data-route="NET" type="button">aprs.fi (Net)</button>
+          <button data-route="BOTH" type="button">RF + aprs.fi</button>
+        </div>
+        <div id="aprs-is-status" class="muted small">Route: RF only. Tap aprs.fi &uarr; on any packet to upload selectively.</div>
+        <div class="row-between" style="border-top:1px solid var(--border); padding-top:8px; margin-top:2px;">
+          <div>
+            <div style="font-weight:700;">Live aprs.fi RX Feed</div>
+            <div id="is-rx-status" class="muted small">Offline (internet filtered feed)</div>
+          </div>
+          <div class="row-actions">
+            <select id="is-rx-radius">
+              <option value="25">25 km</option>
+              <option value="50" selected>50 km</option>
+              <option value="100">100 km</option>
+              <option value="250">250 km</option>
+            </select>
+            <button id="btn-is-rx" class="mini-btn primary" type="button">LIVE RX</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Saved QTH Presets</span>
+          <div class="row-actions">
+            <button id="btn-qth-capture" class="mini-btn" type="button">+ CAPTURE GPS</button>
+            <button id="btn-qth-add" class="mini-btn" type="button">+ CUSTOM</button>
+          </div>
+        </div>
+        <div id="qth-list" class="list-box compact"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>APRS Chat (WhatsApp Style)</span>
+          <button id="btn-chat-new" class="mini-btn" type="button">+ CALLSIGN</button>
+        </div>
+        <div id="chat-peers" class="peer-strip"></div>
+        <div id="chat-thread" class="chat-thread"></div>
+        <div class="chat-compose">
+          <input id="chat-input" type="text" maxlength="67" placeholder="Message APRS station..." />
+          <button id="btn-chat-send" class="mini-btn primary" type="button">SEND</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Live Packet Feed</span>
+          <div class="seg small" id="aprs-flt-seg">
+            <button data-flt="ALL" class="active" type="button">ALL</button>
+            <button data-flt="POS" type="button">POS</button>
+            <button data-flt="MSG" type="button">MSG</button>
+            <button data-flt="WX" type="button">WX</button>
+          </div>
+        </div>
+        <div id="packet-feed" class="list-box"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: SCAN -->
+    <section id="tab-scan" class="tab scroll-tab">
+      <div class="card">
+        <div class="card-head">
+          <span>Smart Activity Scanner</span>
+          <button id="btn-scan-run" class="mini-btn primary" type="button">START SCAN</button>
+        </div>
+        <div class="form-grid">
+          <label>Start (MHz)<input id="scan-start" type="number" step="0.025" value="144.000" /></label>
+          <label>End (MHz)<input id="scan-end" type="number" step="0.025" value="146.000" /></label>
+          <label>Step (kHz)
+            <select id="scan-step">
+              <option value="1250">12.5 kHz</option>
+              <option value="2500" selected>25.0 kHz</option>
+              <option value="5000">50.0 kHz</option>
+            </select>
+          </label>
+          <label>Threshold +<span id="scan-thresh-lbl">10</span> dB
+            <input id="scan-thresh" type="range" min="4" max="28" value="10" />
+          </label>
+        </div>
+        <div class="scan-status-row">
+          <span id="scan-status" class="muted">Idle — auto-calibrates RF floor on pass 1</span>
+          <button id="btn-scan-clear" class="mini-btn" type="button">CLEAR HITS</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Ranked Active Frequencies</span>
+          <span id="scan-hits-count" class="muted">0 hits</span>
+        </div>
+        <div id="scan-hits" class="list-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Scanner Skip List</span>
+          <span id="skip-count" class="muted">0</span>
+        </div>
+        <div id="skip-list" class="peer-strip"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav id="tabbar">
+    <button data-tab="map" class="active" type="button"><span class="ico">&#128506;</span><span>MAP</span></button>
+    <button data-tab="spec" type="button"><span class="ico">&#128200;</span><span>SPECTRUM</span></button>
+    <button data-tab="radio" type="button"><span class="ico">&#128251;</span><span>RADIO</span></button>
+    <button data-tab="aprs" type="button"><span class="ico">&#128225;</span><span>APRS</span></button>
+    <button data-tab="scan" type="button"><span class="ico">&#128269;</span><span>SCAN</span></button>
+  </nav>
+
+  <!-- CONNECTION MODAL -->
+  <div id="modal-conn" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Radio Connection</h3>
+        <button class="icon-btn close-modal" type="button">&times;</button>
+      </div>
+      <div class="conn-actions">
+        <button id="btn-usb-conn" class="ctrl-btn primary full" type="button">Connect via USB-C OTG</button>
+        <button id="btn-ble-scan" class="ctrl-btn full" type="button">Scan Bluetooth LE (TD-H9 KISS)</button>
+        <button id="btn-is-rx-conn" class="ctrl-btn accent full" type="button">Live aprs.fi RX Feed (Internet)</button>
+        <button id="btn-demo-start" class="ctrl-btn accent full" type="button">Start Live Demo Simulator (Turkey)</button>
+        <button id="btn-disconn" class="ctrl-btn danger full" type="button">Disconnect</button>
+      </div>
+      <div id="conn-usb-info" class="muted small"></div>
+      <div class="card-head" style="margin-top:10px;"><span>Nearby BLE Devices</span></div>
+      <div id="ble-list" class="list-box compact"></div>
+    </div>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <div id="modal-settings" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Settings</h3>
+        <button class="icon-btn close-modal" type="button">&times;</button>
+      </div>
+      <div class="form-stack">
+        <label>My Callsign-SSID<input id="cfg-call" type="text" maxlength="9" placeholder="TA2TST-7" /></label>
+        <label>Fixed Comment<input id="cfg-comment" type="text" maxlength="40" placeholder="TD-H9 H9 Command" /></label>
+        <label>APRS Symbol
+          <select id="cfg-sym">
+            <option value="/>">Car (&gt;)</option>
+            <option value="/[">Handheld / Jogger ([)</option>
+            <option value="/b">Bicycle (b)</option>
+            <option value="/-">House / QTH (-)</option>
+            <option value="/;">Campground (;)</option>
+            <option value="/#">Digipeater (#)</option>
+          </select>
+        </label>
+        <label>APRS Path
+          <select id="cfg-path">
+            <option value="WIDE1-1">WIDE1-1</option>
+            <option value="WIDE1-1,WIDE2-1">WIDE1-1,WIDE2-1</option>
+            <option value="ARISS">ARISS</option>
+            <option value="DIRECT">DIRECT</option>
+          </select>
+        </label>
+        <label>APRS Frequency (MHz)<input id="cfg-aprs-freq" type="number" step="0.005" value="144.800" /></label>
+        <div class="form-grid">
+          <label>APRS-IS Host<input id="cfg-is-host" type="text" value="euro.aprs2.net" /></label>
+          <label>Port<input id="cfg-is-port" type="number" value="14580" /></label>
+        </div>
+        <label>APRS-IS Passcode (Licensed Callsign Required)
+          <div class="row-actions">
+            <input id="cfg-is-pass" type="text" maxlength="10" placeholder="Passcode" style="flex:1;" />
+            <button id="btn-calc-pass" class="mini-btn accent" type="button">AUTO</button>
+          </div>
+        </label>
+        <div class="row-between">
+          <span id="cfg-cache-stats" class="muted">Cache: 0 tiles (0 MB)</span>
+          <button id="btn-clear-cache" class="mini-btn danger" type="button">CLEAR CACHE</button>
+        </div>
+        <button id="btn-save-settings" class="ctrl-btn primary full" type="button">SAVE SETTINGS</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GPS SOURCE MODAL -->
+  <div id="modal-gps" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>GPS Source Menu</h3>
+        <button class="icon-btn close-modal" type="button">&times;</button>
+      </div>
+      <div class="form-stack">
+        <div class="seg full-seg" id="gps-mode-seg">
+          <button data-gsrc="auto" class="active" type="button">AUTO</button>
+          <button data-gsrc="phone" type="button">PHONE GPS</button>
+          <button data-gsrc="radio" type="button">RADIO GPS</button>
+        </div>
+        <div id="gps-card-phone" class="gps-card">
+          <div class="row-between">
+            <strong>Phone GPS (Xiaomi)</strong>
+            <span id="gps-phone-badge" class="badge gps-wait">WAIT</span>
+          </div>
+          <div id="gps-phone-info" class="muted small mono">Waiting for phone location...</div>
+          <button id="btn-use-phone-gps" class="mini-btn primary" type="button">SELECT PHONE GPS</button>
+        </div>
+        <div id="gps-card-radio" class="gps-card">
+          <div class="row-between">
+            <strong>Radio GPS (TD-H9 NMEA)</strong>
+            <span id="gps-radio-badge" class="badge gps-wait">WAIT</span>
+          </div>
+          <div id="gps-radio-info" class="muted small mono">Waiting for TD-H9 NMEA stream...</div>
+          <button id="btn-use-radio-gps" class="mini-btn primary" type="button">SELECT RADIO GPS</button>
+        </div>
+        <div class="row-actions">
+          <button id="btn-gps-center" class="ctrl-btn full" type="button">Center Map</button>
+          <button id="btn-gps-perm" class="ctrl-btn accent full" type="button">Request GPS Perm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- KEYPAD / PROMPT MODAL -->
+  <div id="modal-prompt" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="prompt-title">Input</h3>
+        <button class="icon-btn close-modal" type="button">&times;</button>
+      </div>
+      <div id="prompt-body" class="form-stack"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="vendor/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
