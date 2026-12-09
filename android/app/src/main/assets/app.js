@@ -78,7 +78,14 @@
   let tileLayer = null;
   const mapMarkers = {};
   const mapTracks = {};
+  const MAX_STATION_MARKERS = 350;
+  const stationOrder = [];
   let meMarker = null;
+  let issMarker = null;
+  let issFootprint = null;
+  let issTrackLayers = [];
+  let issData = { active: false, follow: false };
+  let feedTimer = null;
 
   function toast(msg) {
     const el = $("toast");
@@ -116,7 +123,7 @@
       if (p.gpsSource) state.gpsSource = p.gpsSource;
       if (p.chats) state.chats = p.chats;
       if (p.msgSeq) state.msgSeq = p.msgSeq;
-      if (p.isRadiusKm) state.aprsIsRx.radiusKm = p.isRadiusKm;
+      if (p.isRadiusKm !== undefined) state.aprsIsRx.radiusKm = p.isRadiusKm;
     } catch (_) {}
   }
 
@@ -346,6 +353,18 @@
     const cls = st.kind === "WX" ? "wx" : st.custom ? "custom" : "";
     const icon = L.divIcon({ className: "", html: `<div class="aprs-pin ${cls}">${st.call}</div>` });
     if (!mapMarkers[st.call]) {
+      if (stationOrder.length >= MAX_STATION_MARKERS) {
+        const oldCall = stationOrder.shift();
+        if (oldCall && mapMarkers[oldCall]) {
+          map.removeLayer(mapMarkers[oldCall]);
+          delete mapMarkers[oldCall];
+        }
+        if (oldCall && mapTracks[oldCall]) {
+          map.removeLayer(mapTracks[oldCall]);
+          delete mapTracks[oldCall];
+        }
+      }
+      stationOrder.push(st.call);
       const m = L.marker([st.lat, st.lon], { icon }).addTo(map);
       m.on("click", () => showStationSheet(st.call));
       mapMarkers[st.call] = m;
@@ -360,6 +379,116 @@
       }
     }
     $("map-count").textContent = `${Object.keys(state.stations).length} stations`;
+  }
+
+  function clearIssLayers() {
+    if (!map) return;
+    if (issMarker) { map.removeLayer(issMarker); issMarker = null; }
+    if (issFootprint) { map.removeLayer(issFootprint); issFootprint = null; }
+    issTrackLayers.forEach((l) => map.removeLayer(l));
+    issTrackLayers = [];
+  }
+
+  function renderIssOnMap(d) {
+    issData = { ...issData, ...d };
+    const fab = $("btn-map-iss");
+    const hud = $("iss-hud");
+    fab.classList.toggle("iss-on", !!issData.active);
+    if (!issData.active || d.lat == null || d.lon == null) {
+      hud.classList.add("hidden");
+      clearIssLayers();
+      return;
+    }
+    const visTag = d.elDeg != null ? (d.elDeg >= 0 ? `EL ${Math.round(d.elDeg)}° AOS` : `EL ${Math.round(d.elDeg)}°`) : `${Math.round(d.altKm || 418)}km`;
+    hud.textContent = `ISS (${d.source || "LIVE"}) · ${d.lat.toFixed(2)}, ${d.lon.toFixed(2)} · ${visTag}`;
+    hud.classList.remove("hidden");
+
+    if (!map) return;
+    const icon = L.divIcon({ className: "", html: `<div class="aprs-pin iss">ISS ${visTag}</div>` });
+    if (!issMarker) {
+      issMarker = L.marker([d.lat, d.lon], { icon, zIndexOffset: 900 }).addTo(map);
+      issMarker.on("click", showIssSheet);
+    } else {
+      issMarker.setLatLng([d.lat, d.lon]).setIcon(icon);
+    }
+    const radiusM = (d.footprintKm || 2200) * 1000;
+    if (!issFootprint) {
+      issFootprint = L.circle([d.lat, d.lon], {
+        radius: radiusM,
+        color: "#e879f9",
+        weight: 1.4,
+        dashArray: "5 5",
+        fillColor: "#e879f9",
+        fillOpacity: 0.06,
+      }).addTo(map);
+    } else {
+      issFootprint.setLatLng([d.lat, d.lon]).setRadius(radiusM);
+    }
+    issTrackLayers.forEach((l) => map.removeLayer(l));
+    issTrackLayers = [];
+    const pts = d.track || [];
+    if (pts.length > 1) {
+      let seg = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        if (Math.abs(pts[i][1] - pts[i - 1][1]) > 180) {
+          if (seg.length > 1) issTrackLayers.push(L.polyline(seg, { color: "#e879f9", weight: 2, opacity: 0.75 }).addTo(map));
+          seg = [pts[i]];
+        } else {
+          seg.push(pts[i]);
+        }
+      }
+      if (seg.length > 1) issTrackLayers.push(L.polyline(seg, { color: "#e879f9", weight: 2, opacity: 0.75 }).addTo(map));
+    }
+    if (issData.follow) map.setView([d.lat, d.lon], Math.max(map.getZoom(), 3));
+  }
+
+  function showIssSheet() {
+    if (!issData.active) return;
+    const d = issData;
+    const lookTxt = d.azDeg != null
+      ? `AZ ${Math.round(d.azDeg)}° · EL ${Math.round(d.elDeg)}° · ${Math.round(d.slantKm)} km`
+      : "Enable Phone/Radio GPS for AZ/EL look angles";
+    const sh = $("station-sheet");
+    sh.innerHTML = `
+      <div class="row-between">
+        <div><strong>ISS (ZARYA / ARISS)</strong> <span class="badge">${d.source || "LIVE"}</span></div>
+        <button class="icon-btn" id="btn-iss-sheet-x" type="button">&times;</button>
+      </div>
+      <div class="small mono" style="color:#f5d0fe; margin:3px 0;">
+        ${d.lat?.toFixed(3)}, ${d.lon?.toFixed(3)} · Alt ${Math.round(d.altKm || 418)} km · ${Math.round(d.velKmh || 27580)} km/h
+      </div>
+      <div class="small muted">${lookTxt}</div>
+      <div class="row-actions" style="margin-top:8px; flex-wrap:wrap;">
+        <button class="mini-btn primary" id="btn-iss-aprs-tune" type="button">145.825 APRS</button>
+        <button class="mini-btn accent" id="btn-iss-voice-tune" type="button">145.800 VOICE</button>
+        <button class="mini-btn" id="btn-iss-follow" type="button">${issData.follow ? "UNFOLLOW" : "FOLLOW"}</button>
+        <button class="mini-btn danger" id="btn-iss-stop" type="button">STOP</button>
+      </div>
+    `;
+    sh.classList.remove("hidden");
+    $("btn-iss-sheet-x").onclick = () => sh.classList.add("hidden");
+    $("btn-iss-aprs-tune").onclick = () => {
+      stopSpectrumAndScan();
+      state.radio.freq10 = 14582500; state.radio.am = false; state.radio.spk = true;
+      Native && Native.aprsMode(14582500, true);
+      updateTopBar(); updateRadioView(); toast("Tuned 145.82500 MHz ISS APRS");
+    };
+    $("btn-iss-voice-tune").onclick = () => {
+      stopSpectrumAndScan();
+      state.radio.freq10 = 14580000; state.radio.am = false; state.radio.spk = true;
+      Native && Native.tune(14580000, false, true);
+      updateTopBar(); updateRadioView(); toast("Tuned 145.80000 MHz ISS Voice");
+    };
+    $("btn-iss-follow").onclick = () => {
+      issData.follow = !issData.follow;
+      if (issData.follow && map && d.lat != null) map.setView([d.lat, d.lon], 4);
+      showIssSheet();
+    };
+    $("btn-iss-stop").onclick = () => {
+      issData.follow = false;
+      sh.classList.add("hidden");
+      Native && Native.stopIssTrack();
+    };
   }
 
   function showStationSheet(call) {
@@ -721,7 +850,7 @@
     $("is-rx-status").textContent = rx.connected
       ? `${rx.status} · ${rx.count} pkts`
       : rx.status || "Offline (internet filtered feed)";
-    $("is-rx-radius").value = String(rx.radiusKm || 50);
+    $("is-rx-radius").value = String(rx.radiusKm ?? 50);
   }
 
   function startLiveAprsIsRx() {
@@ -734,7 +863,8 @@
       lat = c.lat;
       lon = c.lng;
     }
-    const radiusKm = Number($("is-rx-radius").value || state.aprsIsRx.radiusKm || 50);
+    const radVal = $("is-rx-radius").value;
+    const radiusKm = radVal !== "" ? Number(radVal) : state.aprsIsRx.radiusKm;
     state.aprsIsRx.radiusKm = radiusKm;
     persistState();
     Native.startAprsIsRx(
@@ -746,7 +876,15 @@
       lon,
       radiusKm
     );
-    toast(`Connecting APRS-IS (${radiusKm} km)...`);
+    toast(radiusKm === 0 ? "Connecting APRS-IS (ALL WORLD)..." : `Connecting APRS-IS (${radiusKm} km)...`);
+  }
+
+  function schedulePacketFeedRender() {
+    if (feedTimer) return;
+    feedTimer = setTimeout(() => {
+      feedTimer = null;
+      renderPacketFeed();
+    }, 350);
   }
 
   function renderPacketFeed() {
@@ -1063,6 +1201,9 @@
           }
           break;
         }
+        case "iss":
+          renderIssOnMap(d);
+          break;
         case "aprs_is_rx_state":
           state.aprsIsRx.connected = !!d.connected;
           state.aprsIsRx.status = d.status || "";
@@ -1075,7 +1216,7 @@
           const pktObj = { id: "rx" + (++state.pktSeq), ...d, source: srcType, time, isState: "" };
           state.packets.unshift(pktObj);
           state.packets = state.packets.slice(0, 200);
-          renderPacketFeed();
+          schedulePacketFeedRender();
           if (state.settings.autoIGate && srcType === "RF" && state.transport !== "DEMO" && state.transport !== "OFFLINE") {
             uploadSinglePacket(pktObj);
           }
@@ -1177,6 +1318,13 @@
     };
     $("btn-demo-start").onclick = () => { Native && Native.startDemo(); closeAllModals(); };
     $("btn-is-rx-conn").onclick = () => { closeAllModals(); startLiveAprsIsRx(); switchTab("map"); };
+    $("btn-iss-conn").onclick = () => {
+      closeAllModals();
+      issData.follow = true;
+      Native && Native.startIssTrack();
+      switchTab("map");
+      toast("Starting Live ISS Tracker...");
+    };
     $("btn-disconn").onclick = () => { stopSpectrumAndScan(); Native && Native.disconnect(); closeAllModals(); };
 
     // Settings
@@ -1255,6 +1403,18 @@
         setMapLayer(b.dataset.layer);
       })
     );
+    $("btn-map-iss").onclick = () => {
+      if (!Native) return;
+      if (issData.active) {
+        issData.follow = false;
+        Native.stopIssTrack();
+      } else {
+        issData.follow = true;
+        Native.startIssTrack();
+        toast("Tracking ISS (ZARYA)...");
+      }
+    };
+    $("iss-hud").onclick = showIssSheet;
     $("btn-map-locate").onclick = () => {
       const g = activeGps();
       if (map) map.setView([g.lat, g.lon], 13);
@@ -1372,7 +1532,7 @@
       }
     };
     $("is-rx-radius").onchange = () => {
-      state.aprsIsRx.radiusKm = Number($("is-rx-radius").value || 50);
+      state.aprsIsRx.radiusKm = Number($("is-rx-radius").value);
       persistState();
       if (state.aprsIsRx.connected) startLiveAprsIsRx();
     };

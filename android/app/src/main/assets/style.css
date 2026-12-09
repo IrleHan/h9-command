@@ -94,6 +94,15 @@ html, body {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 .fab.accent { background: var(--cyan); color: #041019; border-color: var(--cyan); }
+.fab.iss-on { background: #3b0f47; border-color: #e879f9; color: #f5d0fe; box-shadow: 0 0 12px rgba(232, 121, 249, 0.5); }
+.iss-hud {
+  position: absolute; left: 8px; top: 46px; z-index: 600;
+  background: rgba(16, 22, 34, 0.92); border: 1px solid #e879f9; color: #f5d0fe;
+  padding: 5px 9px; border-radius: 8px; font-size: 11px; font-weight: 700;
+  font-family: ui-monospace, monospace; text-align: left;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+.aprs-pin.iss { border-color: #e879f9; background: #2d0a38; color: #fdf4ff; font-size: 11px; }
 .map-hint {
   position: absolute; left: 8px; bottom: 8px; z-index: 500;
   background: rgba(8, 11, 16, 0.78); padding: 3px 8px; border-radius: 6px;

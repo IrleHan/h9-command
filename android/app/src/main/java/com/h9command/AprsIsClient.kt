@@ -62,19 +62,23 @@ class AprsIsClient {
         ): String {
             val cleanCall = callsign.trim().uppercase(Locale.US).ifEmpty { "N0CALL" }
             val cleanPass = passcode.trim().ifEmpty { "-1" }
-            val r = radiusKm.coerceIn(10, 500)
             val base = cleanCall.substringBefore('-')
             val group = if (cleanCall == "N0CALL" || base.isEmpty()) "" else " g/$base*"
-            return String.format(
-                Locale.US,
-                "user %s pass %s vers H9Command 1.0.3 filter r/%.3f/%.3f/%d%s",
-                cleanCall,
-                cleanPass,
-                lat,
-                lon,
-                r,
-                group
-            )
+            return if (radiusKm <= 0) {
+                "user $cleanCall pass $cleanPass vers H9Command 1.0.4 filter t/pmw$group"
+            } else {
+                val r = radiusKm.coerceIn(10, 20_000)
+                String.format(
+                    Locale.US,
+                    "user %s pass %s vers H9Command 1.0.4 filter r/%.3f/%.3f/%d%s",
+                    cleanCall,
+                    cleanPass,
+                    lat,
+                    lon,
+                    r,
+                    group
+                )
+            }
         }
     }
 
@@ -182,8 +186,10 @@ class AprsIsClient {
         stopStream()
         val targetHost = host.trim().ifEmpty { DEFAULT_HOST }
         val targetPort = if (port in 1..65535) port else DEFAULT_PORT
+        val cleanCall = callsign.trim().uppercase(Locale.US)
         val loginLine = buildFilterLogin(callsign, passcode, lat, lon, radiusKm)
-        val r = radiusKm.coerceIn(10, 500)
+        val scopeLabel = if (radiusKm <= 0) "ALL WORLD" else "${radiusKm.coerceIn(10, 20_000)}km"
+        val minIntervalMs = if (radiusKm <= 0 || radiusKm >= 1000) 80L else 0L
 
         streamRunning.set(true)
         streamThread = Thread({
@@ -209,9 +215,10 @@ class AprsIsClient {
                         reader.readLine()
                         writer.write("$loginLine\r\n")
                         writer.flush()
-                        onState(true, "APRS-IS Live ($h, ${r}km)", rxCount)
+                        onState(true, "APRS-IS Live ($h, $scopeLabel)", rxCount)
 
                         var lastStateAt = System.currentTimeMillis()
+                        var lastForwardAt = 0L
                         while (streamRunning.get()) {
                             val line = try {
                                 reader.readLine()
@@ -221,11 +228,16 @@ class AprsIsClient {
                             if (line.isBlank() || line.startsWith('#')) continue
                             val pkt = KissCodec.decodeTnc2(line) ?: continue
                             rxCount++
-                            onPacket(pkt)
                             val now = System.currentTimeMillis()
+                            val myMsg = pkt.kind == "MSG" && cleanCall != "N0CALL" &&
+                                pkt.addressee.equals(cleanCall, ignoreCase = true)
+                            if (minIntervalMs == 0L || myMsg || (now - lastForwardAt >= minIntervalMs)) {
+                                lastForwardAt = now
+                                onPacket(pkt)
+                            }
                             if (now - lastStateAt >= 1200L) {
                                 lastStateAt = now
-                                onState(true, "APRS-IS Live ($h, ${r}km)", rxCount)
+                                onState(true, "APRS-IS Live ($h, $scopeLabel)", rxCount)
                             }
                         }
                     }

@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PREFS_NAME = "h9_command_prefs"
         private const val KEY_APP_STATE = "app_state_json"
+        private const val KEY_ISS_TLE = "iss_cached_tle"
         private const val REQ_PERMS = 1001
     }
 
@@ -38,6 +39,7 @@ class MainActivity : Activity() {
     private lateinit var usbTransport: UsbSerialTransport
     private lateinit var bleTransport: BleKissTransport
     private lateinit var simulator: SimulatorEngine
+    private lateinit var issTracker: IssTracker
     private val aprsIs = AprsIsClient()
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -57,6 +59,7 @@ class MainActivity : Activity() {
             phoneLon = loc.longitude
             phoneGpsValid = true
             simulator.updateAnchorGps(phoneLat, phoneLon)
+            issTracker.setObserver(phoneLat, phoneLon, true)
             val obj = JSONObject()
                 .put("valid", true)
                 .put("lat", phoneLat)
@@ -123,6 +126,39 @@ class MainActivity : Activity() {
 
         tileServer = TileCacheServer(this).apply { start() }
         simulator = SimulatorEngine(::handleH9Event)
+        issTracker = IssTracker(
+            onTelemetry = { t ->
+                val trackArr = JSONArray()
+                for ((tLat, tLon) in t.track) {
+                    trackArr.put(JSONArray().put(tLat).put(tLon))
+                }
+                val obj = JSONObject()
+                    .put("active", issTracker.isActive())
+                    .put("lat", t.lat)
+                    .put("lon", t.lon)
+                    .put("altKm", t.altKm)
+                    .put("velKmh", t.velKmh)
+                    .put("footprintKm", t.footprintKm)
+                    .put("source", t.source)
+                    .put("track", trackArr)
+                if (t.look != null) {
+                    obj.put("azDeg", t.look.azDeg)
+                        .put("elDeg", t.look.elDeg)
+                        .put("slantKm", t.look.slantKm)
+                        .put("visible", t.look.elDeg >= 0.0)
+                }
+                emitJs("iss", obj)
+            },
+            onTleUpdated = { raw ->
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ISS_TLE, raw)
+                    .apply()
+            }
+        ).apply {
+            val cached = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_ISS_TLE, "") ?: ""
+            setCachedTle(cached)
+        }
         usbTransport = UsbSerialTransport(
             this,
             onEvent = ::handleH9Event,
@@ -315,6 +351,9 @@ class MainActivity : Activity() {
                         .put("lat", ev.fix.lat)
                         .put("lon", ev.fix.lon)
                         .put("sats", ev.fix.sats)
+                    if (ev.fix.valid && !phoneGpsValid) {
+                        issTracker.setObserver(ev.fix.lat, ev.fix.lon, true)
+                    }
                 } else {
                     obj.put("valid", false)
                 }
@@ -399,6 +438,7 @@ class MainActivity : Activity() {
         usbTransport.disconnect()
         bleTransport.disconnect()
         simulator.shutdown()
+        issTracker.shutdown()
         aprsIs.shutdown()
         tileServer.stop()
         webView.destroy()
@@ -670,6 +710,17 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun stopAprsIsRx() {
             aprsIs.stopStream()
+        }
+
+        @JavascriptInterface
+        fun startIssTrack() {
+            issTracker.start()
+        }
+
+        @JavascriptInterface
+        fun stopIssTrack() {
+            issTracker.stop()
+            emitJs("iss", JSONObject().put("active", false))
         }
 
         @JavascriptInterface

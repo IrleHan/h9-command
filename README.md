@@ -10,7 +10,7 @@
 
 | Folder | Contents |
 |---|---|
-| [`android/`](android/) | Native Kotlin + WebView Android app (`H9 Command v1.0.3`, minSdk 26 / targetSdk 34) |
+| [`android/`](android/) | Native Kotlin + WebView Android app (`H9 Command v1.0.4`, minSdk 26 / targetSdk 34) |
 | [`radio-modules/`](radio-modules/) | C & Pi32v2 assembly sources for `PHONE LINK`, `BAND SCOPE`, `SMART SCAN`, `FREQ CATCH`, and `APRS Hub` |
 | [`tools/`](tools/) | Standalone cross-platform USB-C `.h9mod` flasher (`h9_usb_modules.py`) + unit tests |
 | [`releases/`](releases/) | Prebuilt APK, 8 ready-to-flash `.h9mod` files, and `SHA256SUMS.txt` |
@@ -23,9 +23,10 @@
 - **Dual Transports + Demo + APRS-IS Internet:**
   - **USB-C OTG (`115200 8N1` CDC)** and **Bluetooth LE GATT KISS**
   - **Live Demo Simulator:** Test Map, Spectrum/Waterfall, Close Call, and interactive APRS Chat without the radio connected
-  - **Live `aprs.fi` (APRS-IS) RX Feed:** Stream real nearby stations (`25–250 km` filter) straight from `euro.aprs2.net:14580` (works read-only even without a passcode)
+  - **Live `aprs.fi` (APRS-IS) RX Feed:** Stream real nearby stations (`10–2500 km` or `ALL WORLD` filter) straight from `euro.aprs2.net:14580` (works read-only even without a passcode)
+  - **Live ISS (ARISS) Tracker:** Real-time International Space Station telemetry, 90-minute orbital ground track, RF horizon footprint, live Azimuth/Elevation/Slant Range look angles, and 1-tap `145.825` APRS / `145.800` Voice tuning
 - **5 Tabs:**
-  1. **`MAP` (Local `aprs.fi`):** Bundled offline-first Leaflet 1.9.4 with local disk PNG tile cache (`Dark` / `OSM` / `Topo` / `Sat`), live station markers & tracks, distance/bearing, station sheet, long-press to send custom APRS map pin.
+  1. **`MAP` (Local `aprs.fi` + ISS):** Bundled offline-first Leaflet 1.9.4 with local disk PNG tile cache (`Dark` / `OSM` / `Topo` / `Sat`), live station markers & tracks, live **ISS** pass overlay, distance/bearing, station sheet, long-press to send custom APRS map pin.
   2. **`SPECTRUM`:** Real-time Spectrum Analyzer + Peak Hold + scrolling Color Waterfall (`Turbo` / `Viridis` / `Thermal`), band presets, tap anywhere to tune & listen.
   3. **`RADIO`:** `18–600 MHz` VFO + numeric keypad, `FM/AM`, `SPK MON/MUTE`, animated S-meter (`S0..S9+40 / dBm`), live CTCSS/DCS decoder, Near-Field **Close Call**, band-locked **Hold-to-PTT**, unlimited Memory Channels.
   4. **`APRS`:** Dedicated **Phone / Radio GPS Source Menu** (`AUTO` / `PHONE` / `RADIO`), 3-way TX route (**`RF`** | **`aprs.fi`** | **`RF + aprs.fi`**), per-packet selective **`aprs.fi ↑`** upload + optional Auto-IGate, Saved QTH presets, WhatsApp-style `SENT / ACK / REJ` chat.
@@ -50,11 +51,11 @@
 ## Quick Start
 
 ### 1. Install Android App
-Download [`releases/h9-command-v1.0.3-debug.apk`](releases/h9-command-v1.0.3-debug.apk) on your phone and install, or via ADB:
+Download [`releases/h9-command-v1.0.4-debug.apk`](releases/h9-command-v1.0.4-debug.apk) on your phone and install, or via ADB:
 ```bash
-adb install -r releases/h9-command-v1.0.3-debug.apk
+adb install -r releases/h9-command-v1.0.4-debug.apk
 ```
-To try immediately without hardware: tap **`OFFLINE` -> `Start Live Demo Simulator`** or **`Live aprs.fi RX Feed`**.
+To try immediately without hardware: tap **`OFFLINE` -> `Start Live Demo Simulator`**, **`Live aprs.fi RX Feed`**, or **`Track ISS Live`**.
 
 ### 2. Flash Modules to Tidradio TD-H9 (via USB-C)
 Ensure your TD-H9 runs H9 Toolbox firmware (`v0.1.10-rc.10+`, USB KISS disabled while flashing) and connect it over USB-C:
@@ -92,7 +93,7 @@ python radio-modules/phone_link/build_phone_link.py
 
 ## Hızlı Türkçe Başlangıç
 
-1. Telefonunuza `releases/h9-command-v1.0.3-debug.apk` dosyasını kurun.
+1. Telefonunuza `releases/h9-command-v1.0.4-debug.apk` dosyasını kurun.
 2. Telsiz yanınızda değilken denemek için uygulamada **`OFFLINE` -> `Start Live Demo Simulator`** veya **`Live aprs.fi RX Feed`** seçeneğine dokunun.
 3. Telsize modül yüklemek için TD-H9'u USB-C ile PC'ye bağlayıp `python tools/h9_usb_modules.py install releases/phone_link.h9mod` komutunu çalıştırın; ardından telsizde `Tools -> PHONE LINK` menüsünü açıp telefonla Type-C OTG veya Bluetooth LE üzerinden bağlanın.
 

@@ -33,9 +33,15 @@ class AprsIsClientTest {
     @Test
     fun filterLoginReadOnlyAndVerified() {
         val ro = AprsIsClient.buildFilterLogin("", "", 39.9208, 32.8541, 50)
-        assertEquals("user N0CALL pass -1 vers H9Command 1.0.3 filter r/39.921/32.854/50", ro)
+        assertEquals("user N0CALL pass -1 vers H9Command 1.0.4 filter r/39.921/32.854/50", ro)
 
-        val auth = AprsIsClient.buildFilterLogin("ta2tst-7", "12345", 39.9208, 32.8541, 100)
-        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.0.3 filter r/39.921/32.854/100 g/TA2TST*", auth)
+        val auth = AprsIsClient.buildFilterLogin("ta2tst-7", "12345", 39.9208, 32.8541, 2500)
+        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.0.4 filter r/39.921/32.854/2500 g/TA2TST*", auth)
+
+        val world = AprsIsClient.buildFilterLogin("TA2TST-7", "12345", 39.9208, 32.8541, 0)
+        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.0.4 filter t/pmw g/TA2TST*", world)
+
+        val minRadius = AprsIsClient.buildFilterLogin("", "", 39.9208, 32.8541, 2)
+        assertEquals("user N0CALL pass -1 vers H9Command 1.0.4 filter r/39.921/32.854/10", minRadius)
     }
 }

@@ -39,9 +39,11 @@
         <span id="map-count" class="pill small">0 stations</span>
       </div>
       <div class="map-overlay-fab">
+        <button id="btn-map-iss" class="fab" type="button" title="Toggle Live ISS Tracker">ISS</button>
         <button id="btn-map-locate" class="fab" type="button" title="Center on My GPS">&#8982;</button>
         <button id="btn-map-beacon" class="fab accent" type="button" title="Send GPS Beacon">TX</button>
       </div>
+      <button id="iss-hud" class="iss-hud hidden" type="button"></button>
       <div class="map-hint">Long-press map to drop &amp; TX custom APRS pin</div>
       <div id="station-sheet" class="sheet hidden"></div>
     </section>
@@ -169,10 +171,15 @@
           </div>
           <div class="row-actions">
             <select id="is-rx-radius">
+              <option value="10">10 km</option>
               <option value="25">25 km</option>
               <option value="50" selected>50 km</option>
               <option value="100">100 km</option>
               <option value="250">250 km</option>
+              <option value="500">500 km</option>
+              <option value="1000">1000 km</option>
+              <option value="2500">2500 km</option>
+              <option value="0">ALL WORLD</option>
             </select>
             <button id="btn-is-rx" class="mini-btn primary" type="button">LIVE RX</button>
           </div>
@@ -281,6 +288,7 @@
         <button id="btn-usb-conn" class="ctrl-btn primary full" type="button">Connect via USB-C OTG</button>
         <button id="btn-ble-scan" class="ctrl-btn full" type="button">Scan Bluetooth LE (TD-H9 KISS)</button>
         <button id="btn-is-rx-conn" class="ctrl-btn accent full" type="button">Live aprs.fi RX Feed (Internet)</button>
+        <button id="btn-iss-conn" class="ctrl-btn accent full" type="button">Track ISS Live (Space Station)</button>
         <button id="btn-demo-start" class="ctrl-btn accent full" type="button">Start Live Demo Simulator (Turkey)</button>
         <button id="btn-disconn" class="ctrl-btn danger full" type="button">Disconnect</button>
       </div>
