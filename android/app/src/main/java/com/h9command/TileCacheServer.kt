@@ -12,11 +12,17 @@ import java.net.Socket
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.tan
 
 class TileCacheServer(context: Context) {
     private val cacheRoot = File(context.filesDir, "tile_cache").apply { mkdirs() }
     private val pool = Executors.newFixedThreadPool(8)
     private val running = AtomicBoolean(false)
+    private val prefetchCancelled = AtomicBoolean(false)
+    private val prefetching = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     var port: Int = 0
         private set
@@ -75,6 +81,80 @@ class TileCacheServer(context: Context) {
     fun clearCache(): CacheStats {
         cacheRoot.listFiles()?.forEach { it.deleteRecursively() }
         return CacheStats(0, 0L)
+    }
+
+    fun cancelPrefetch() {
+        prefetchCancelled.set(true)
+    }
+
+    fun prefetchRegion(
+        layer: String,
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minZoom: Int,
+        maxZoom: Int,
+        onProgress: (done: Int, total: Int, downloaded: Int, finished: Boolean) -> Unit
+    ) {
+        if (prefetching.getAndSet(true)) return
+        prefetchCancelled.set(false)
+        Thread({
+            try {
+                val cacheSrc = if (layer == "dark") "osm" else layer
+                val ext = if (cacheSrc == "sat") "jpg" else "png"
+                val srcDir = File(cacheRoot, cacheSrc).apply { mkdirs() }
+                val coords = ArrayList<Triple<Int, Int, Int>>()
+                val latDeg = radiusKm / 111.32
+                val lonDeg = radiusKm / (111.32 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
+                val zMin = minZoom.coerceIn(4, 15)
+                val zMax = maxZoom.coerceIn(zMin, 15)
+                for (z in zMin..zMax) {
+                    val (x1, y1) = latLonToTile(lat + latDeg, lon - lonDeg, z)
+                    val (x2, y2) = latLonToTile(lat - latDeg, lon + lonDeg, z)
+                    for (x in minOf(x1, x2)..maxOf(x1, x2)) {
+                        for (y in minOf(y1, y2)..maxOf(y1, y2)) {
+                            if (coords.size < 400) coords += Triple(z, x, y)
+                        }
+                    }
+                }
+                val total = coords.size
+                var done = 0
+                var downloaded = 0
+                onProgress(0, total, 0, false)
+                for ((z, x, y) in coords) {
+                    if (prefetchCancelled.get() || !running.get()) break
+                    val f = File(srcDir, "${z}_${x}_${y}.$ext")
+                    if (!f.isFile || f.length() == 0L) {
+                        val url = when (cacheSrc) {
+                            "topo" -> "https://tile.opentopomap.org/$z/$x/$y.png"
+                            "sat" -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
+                            else -> "https://tile.openstreetmap.org/$z/$x/$y.png"
+                        }
+                        val bytes = fetchUpstream(url)
+                        if (bytes != null && bytes.size > 64) {
+                            runCatching { f.writeBytes(bytes) }
+                            downloaded++
+                        }
+                    }
+                    done++
+                    if (done % 10 == 0 || done == total) {
+                        onProgress(done, total, downloaded, false)
+                    }
+                }
+                onProgress(done, total, downloaded, true)
+            } finally {
+                prefetching.set(false)
+            }
+        }, "H9-TilePrefetch").start()
+    }
+
+    private fun latLonToTile(lat: Double, lon: Double, z: Int): Pair<Int, Int> {
+        val n = 1 shl z
+        val cLat = lat.coerceIn(-85.0, 85.0)
+        val x = (((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+        val r = Math.toRadians(cLat)
+        val y = ((1.0 - ln(tan(r) + 1.0 / cos(r)) / PI) / 2.0 * n).toInt().coerceIn(0, n - 1)
+        return x to y
     }
 
     private fun handleClient(socket: Socket) {

@@ -14,17 +14,24 @@ import android.hardware.usb.UsbManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 class MainActivity : Activity() {
     companion object {
@@ -32,6 +39,8 @@ class MainActivity : Activity() {
         private const val KEY_APP_STATE = "app_state_json"
         private const val KEY_ISS_TLE = "iss_cached_tle"
         private const val REQ_PERMS = 1001
+        private const val REQ_MEDIA_PERMS = 1002
+        private const val REQ_FILE_PICK = 1003
     }
 
     private lateinit var webView: WebView
@@ -48,6 +57,10 @@ class MainActivity : Activity() {
     private var webReady = false
     private var pttHeld = false
     private var lastFreq10 = 14_480_000L
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private var pendingMediaReq: PermissionRequest? = null
+    private var fileUploadCb: ValueCallback<Array<Uri>>? = null
 
     private var phoneLat = 0.0
     private var phoneLon = 0.0
@@ -83,15 +96,16 @@ class MainActivity : Activity() {
             when (intent.action) {
                 UsbSerialTransport.ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    val dev = usbDeviceExtra(intent)
+                    val dev = usbDeviceExtra(intent) ?: usbTransport.findH9Device()
                     if (granted && dev != null) {
                         connectUsbInternal(dev)
                     } else {
+                        statusText = "USB permission denied"
                         emitTransportState()
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    usbDeviceExtra(intent)?.let { dev ->
+                    (usbDeviceExtra(intent) ?: usbTransport.findH9Device())?.let { dev ->
                         if (dev.vendorId == UsbSerialTransport.H9_VID && dev.productId == UsbSerialTransport.H9_PID) {
                             connectUsbInternal(dev)
                         }
@@ -211,7 +225,48 @@ class MainActivity : Activity() {
             settings.allowUniversalAccessFromFileURLs = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.cacheMode = WebSettings.LOAD_DEFAULT
-            webChromeClient = WebChromeClient()
+            settings.mediaPlaybackRequiresUserGesture = false
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    mainHandler.post {
+                        val needPerms = mutableListOf<String>()
+                        if (request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
+                            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                        ) needPerms += Manifest.permission.RECORD_AUDIO
+                        if (request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) &&
+                            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                        ) needPerms += Manifest.permission.CAMERA
+                        if (needPerms.isEmpty()) {
+                            request.grant(request.resources)
+                        } else {
+                            pendingMediaReq?.deny()
+                            pendingMediaReq = request
+                            requestPermissions(needPerms.toTypedArray(), REQ_MEDIA_PERMS)
+                        }
+                    }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    fileUploadCb?.onReceiveValue(null)
+                    fileUploadCb = filePathCallback
+                    val pick = runCatching { fileChooserParams?.createIntent() }.getOrNull()
+                        ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
+                    return runCatching {
+                        startActivityForResult(pick, REQ_FILE_PICK)
+                        true
+                    }.getOrElse {
+                        fileUploadCb = null
+                        false
+                    }
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     webReady = true
@@ -235,8 +290,17 @@ class MainActivity : Activity() {
         webView.loadUrl("file:///android_asset/index.html")
 
         // Auto-attach USB if TD-H9 is already connected on launch
-        usbTransport.findH9Device()?.let { dev ->
+        val attached = if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usbDeviceExtra(intent) else null
+        (attached ?: usbTransport.findH9Device())?.let { dev ->
             if (usbTransport.hasPermission(dev)) connectUsbInternal(dev)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            val dev = usbDeviceExtra(intent) ?: usbTransport.findH9Device()
+            if (dev != null) connectUsbInternal(dev)
         }
     }
 
@@ -247,7 +311,7 @@ class MainActivity : Activity() {
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(usbReceiver, filter, RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbReceiver, filter)
@@ -263,6 +327,8 @@ class MainActivity : Activity() {
             perms += Manifest.permission.BLUETOOTH_SCAN
             perms += Manifest.permission.BLUETOOTH_CONNECT
         }
+        perms += Manifest.permission.RECORD_AUDIO
+        perms += Manifest.permission.CAMERA
         return perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     }
 
@@ -277,6 +343,21 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMS) {
             startPhoneLocation()
+        } else if (requestCode == REQ_MEDIA_PERMS) {
+            pendingMediaReq?.let { req ->
+                req.grant(req.resources)
+                pendingMediaReq = null
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_PICK) {
+            val res = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            fileUploadCb?.onReceiveValue(res)
+            fileUploadCb = null
         }
     }
 
@@ -441,6 +522,10 @@ class MainActivity : Activity() {
         issTracker.shutdown()
         aprsIs.shutdown()
         tileServer.stop()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
         webView.destroy()
         super.onDestroy()
     }
@@ -646,6 +731,45 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun sendAprsStatus(
+            freq10: Long,
+            src: String,
+            path: String,
+            text: String,
+            route: String,
+            isHost: String,
+            isPort: Int,
+            passcode: String
+        ): String {
+            if (text.isBlank()) return JSONObject().put("ok", false).put("error", "Empty status text").toString()
+            val info = KissCodec.formatAprsStatus(text)
+            return dispatchAprs(route, freq10, src, path, info, isHost, isPort, passcode)
+        }
+
+        @JavascriptInterface
+        fun refreshTransport() {
+            emitTransportState()
+        }
+
+        @JavascriptInterface
+        fun speakText(text: String) {
+            if (text.isBlank()) return
+            mainHandler.post {
+                if (tts == null) {
+                    tts = TextToSpeech(this@MainActivity) { st ->
+                        if (st == TextToSpeech.SUCCESS) {
+                            runCatching { tts?.language = Locale.getDefault() }
+                            ttsReady = true
+                            tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "h9_tts")
+                        }
+                    }
+                } else if (ttsReady) {
+                    tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "h9_tts")
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun uploadPacketToAprsIs(
             packetId: String,
             rawTnc2: String,
@@ -739,5 +863,83 @@ class MainActivity : Activity() {
         fun requestPermissionsNow() {
             mainHandler.post { requestRuntimePermissions() }
         }
+
+        @JavascriptInterface
+        fun prefetchMapRegion(layer: String, lat: Double, lon: Double, radiusKm: Double, minZ: Int, maxZ: Int) {
+            tileServer.prefetchRegion(layer, lat, lon, radiusKm, minZ, maxZ) { done, total, downloaded, finished ->
+                emitJs(
+                    "tile_prefetch",
+                    JSONObject()
+                        .put("done", done)
+                        .put("total", total)
+                        .put("downloaded", downloaded)
+                        .put("finished", finished)
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelMapPrefetch() {
+            tileServer.cancelPrefetch()
+        }
+
+        @JavascriptInterface
+        fun loadSatPasses(lat: Double, lon: Double, refreshOnline: Boolean) {
+            Thread({
+                val jsonArr = runCatching { issTracker.computeSatellitesJson(lat, lon, refreshOnline) }.getOrDefault("[]")
+                emitJs("sat_passes", JSONObject().put("items", JSONArray(jsonArr)))
+            }, "H9-SatPasses").start()
+        }
+
+        @JavascriptInterface
+        fun fetchSolarWeather() {
+            Thread({
+                val kpJson = fetchHttpText("https://services.swpc.noaa.gov/json/planetary_k_index_1m.json")
+                val sfiJson = fetchHttpText("https://services.swpc.noaa.gov/json/f107_cm_flux.json")
+                var kp = -1.0
+                var obsTime = ""
+                var sfi = -1.0
+                runCatching {
+                    if (!kpJson.isNullOrBlank()) {
+                        val arr = JSONArray(kpJson)
+                        if (arr.length() > 0) {
+                            val last = arr.getJSONObject(arr.length() - 1)
+                            kp = last.optDouble("kp_index", last.optDouble("estimated_kp", -1.0))
+                            obsTime = last.optString("time_tag", "")
+                        }
+                    }
+                }
+                runCatching {
+                    if (!sfiJson.isNullOrBlank()) {
+                        val arr = JSONArray(sfiJson)
+                        if (arr.length() > 0) {
+                            val last = arr.getJSONObject(arr.length() - 1)
+                            sfi = last.optDouble("flux", -1.0)
+                        }
+                    }
+                }
+                emitJs(
+                    "solar_weather",
+                    JSONObject()
+                        .put("ok", kp >= 0.0 || sfi >= 0.0)
+                        .put("kp", kp)
+                        .put("sfi", sfi)
+                        .put("obsTime", obsTime)
+                )
+            }, "H9-Solar").start()
+        }
+
+        private fun fetchHttpText(urlStr: String): String? = runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 6000
+                setRequestProperty("User-Agent", "H9Command/1.2.0")
+            }
+            try {
+                if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
     }
 }

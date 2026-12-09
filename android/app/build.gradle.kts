@@ -11,8 +11,8 @@ android {
         applicationId = "com.h9command"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.4"
+        versionCode = 11
+        versionName = "1.3.2"
     }
 
     buildTypes {

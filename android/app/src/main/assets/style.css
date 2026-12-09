@@ -158,7 +158,18 @@ html, body {
   padding: 3px 8px; display: flex; justify-content: space-between;
   font-size: 11px; color: var(--cyan); background: #0a0f18; border-bottom: 1px solid var(--border);
 }
-.spec-canvases { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.spec-canvases { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.spec-cursor {
+  position: absolute; top: 0; bottom: 0; left: 50%; width: 0;
+  border-left: 1.5px dashed #ff4dff; pointer-events: none; z-index: 5;
+  box-shadow: 0 0 6px rgba(255, 77, 255, 0.7);
+}
+.spec-cursor span {
+  position: absolute; top: 3px; left: 4px; white-space: nowrap;
+  background: rgba(24, 8, 32, 0.9); border: 1px solid #ff4dff; color: #ffd6ff;
+  border-radius: 5px; padding: 1px 5px; font-size: 10px; font-weight: 700;
+  font-family: ui-monospace, monospace;
+}
 #cv-spec { flex: 55; width: 100%; display: block; background: #06090f; }
 #cv-water { flex: 45; width: 100%; display: block; background: #04070b; border-top: 1px solid var(--border); }
 
@@ -260,4 +271,70 @@ input, select {
   background: #142235; border: 1px solid var(--cyan); color: #fff;
   padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 600;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+}
+
+/* CUSTOM SPECTRUM BAR & APRS COMPOSER & PEER DELETE */
+.spec-custom {
+  padding: 6px 8px; background: #0c131f; border-bottom: 1px solid var(--border);
+  display: grid; grid-template-columns: 1fr 1fr 0.7fr auto; gap: 6px; align-items: end;
+}
+.spec-custom label { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--muted); }
+.spec-custom input { width: 100%; padding: 5px 6px; font-size: 11px; }
+
+.comp-gps-seg { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
+.comp-gps-seg button { padding: 6px 4px; text-align: center; font-size: 10px; }
+.comp-send-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+
+.peer-chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  border-radius: 999px; background: var(--card2); border: 1px solid var(--border);
+  padding: 2px 4px 2px 9px; white-space: nowrap;
+}
+.peer-chip.active { background: var(--cyan); color: #041019; border-color: var(--cyan); }
+.peer-chip-name { background: transparent; border: none; color: inherit; font-weight: 700; font-size: 11px; padding: 3px 2px; }
+.peer-chip-del {
+  background: transparent; border: none; color: inherit; opacity: 0.75;
+  font-size: 13px; font-weight: 800; padding: 2px 5px; cursor: pointer; line-height: 1;
+}
+.bubble-del {
+  background: transparent; border: none; color: var(--muted);
+  font-size: 12px; padding: 0 3px; cursor: pointer; line-height: 1;
+}
+
+/* SIDE DRAWER */
+.drawer-backdrop {
+  position: fixed; inset: 0; z-index: 950; background: rgba(4, 7, 12, 0.72);
+  display: flex; justify-content: flex-start;
+}
+.drawer {
+  width: 286px; max-width: 84vw; height: 100%;
+  background: #0b1018; border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; box-shadow: 8px 0 28px rgba(0, 0, 0, 0.65);
+}
+.drawer-head {
+  padding: 12px 14px; border-bottom: 1px solid var(--border);
+  display: flex; justify-content: space-between; align-items: center;
+}
+.drawer-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px; }
+.drawer-sec-title {
+  font-size: 10px; font-weight: 800; letter-spacing: 0.7px; text-transform: uppercase;
+  color: var(--muted); padding: 0 4px 4px;
+}
+.drawer-item {
+  width: 100%; text-align: left; background: var(--card); border: 1px solid var(--border);
+  border-radius: 9px; padding: 9px 10px; color: var(--text);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  cursor: pointer; margin-bottom: 5px;
+}
+.drawer-item:active { background: var(--card2); border-color: var(--cyan); }
+.drawer-item-title { font-weight: 700; font-size: 12px; }
+.drawer-item-sub { font-size: 10px; color: var(--muted); }
+.tool-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+}
+textarea {
+  background: #0a0f17; border: 1px solid var(--border); color: var(--text);
+  border-radius: 7px; padding: 7px 9px; font-size: 11px; resize: vertical;
+  user-select: text;
 }

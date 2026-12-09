@@ -137,5 +137,11 @@ class KissCodecTest {
         assertEquals(20, wx.wxTempC)
         assertEquals(48, wx.wxHumidity)
         assertEquals(1015.2, wx.wxPressureHpa!!, 0.1)
+
+        val stsInfo = KissCodec.formatAprsStatus("Mobile on 144.800")
+        assertEquals(">Mobile on 144.800", stsInfo)
+        val sts = KissCodec.decodeTnc2("TA2TST-7>APH901,TCPIP*:$stsInfo")!!
+        assertEquals("STS", sts.kind)
+        assertEquals("Mobile on 144.800", sts.text)
     }
 }

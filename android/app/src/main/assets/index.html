@@ -9,6 +9,7 @@
 </head>
 <body>
   <header id="topbar">
+    <button id="btn-drawer" class="icon-btn" type="button" title="Tools Menu">&#9776;</button>
     <button id="btn-conn" class="pill conn-offline" type="button">
       <span class="dot"></span>
       <span id="conn-label">OFFLINE</span>
@@ -40,6 +41,7 @@
       </div>
       <div class="map-overlay-fab">
         <button id="btn-map-iss" class="fab" type="button" title="Toggle Live ISS Tracker">ISS</button>
+        <button id="btn-map-grayline" class="fab" type="button" title="Toggle Day/Night Grayline">DAY</button>
         <button id="btn-map-locate" class="fab" type="button" title="Center on My GPS">&#8982;</button>
         <button id="btn-map-beacon" class="fab accent" type="button" title="Send GPS Beacon">TX</button>
       </div>
@@ -58,15 +60,23 @@
           <option value="44600000,44620000,64">PMR446 (446.0-446.2)</option>
           <option value="11800000,13700000,190">Airband AM (118-137)</option>
           <option value="16240000,16255000,48">NOAA WX (162.4-162.55)</option>
+          <option value="custom">Custom Range (MHz)</option>
         </select>
         <select id="spec-cmap" title="Waterfall palette">
           <option value="turbo">Turbo</option>
           <option value="viridis">Viridis</option>
           <option value="thermal">Thermal</option>
         </select>
+        <button id="btn-spec-rng" class="mini-btn" type="button">RNG</button>
         <button id="btn-spec-am" class="mini-btn" type="button">FM</button>
         <button id="btn-spec-peak" class="mini-btn" type="button">CLR PK</button>
         <button id="btn-spec-run" class="mini-btn primary" type="button">START</button>
+      </div>
+      <div id="spec-custom-bar" class="spec-custom hidden">
+        <label>Start<input id="spec-c-start" type="number" step="0.025" min="18" max="600" value="144.000" /></label>
+        <label>End<input id="spec-c-end" type="number" step="0.025" min="18" max="600" value="146.000" /></label>
+        <label>Bins<input id="spec-c-bins" type="number" min="24" max="240" value="120" /></label>
+        <button id="btn-spec-apply" class="mini-btn primary" type="button">APPLY</button>
       </div>
       <div class="spec-info-row">
         <span id="spec-tap-readout">Tap spectrum or waterfall to tune</span>
@@ -75,6 +85,7 @@
       <div class="spec-canvases">
         <canvas id="cv-spec"></canvas>
         <canvas id="cv-water"></canvas>
+        <div id="spec-cursor" class="spec-cursor hidden"><span id="spec-cursor-lbl"></span></div>
       </div>
     </section>
 
@@ -123,6 +134,7 @@
               <option value="2">UHF</option>
             </select>
             <button id="btn-catch" class="mini-btn primary" type="button">CATCH</button>
+            <button id="btn-catch-clear" class="mini-btn danger" type="button">CLR</button>
           </div>
         </div>
         <div id="catch-list" class="list-box compact"></div>
@@ -131,7 +143,10 @@
       <div class="card">
         <div class="card-head">
           <span>Saved Memory Channels</span>
-          <span id="ch-count" class="muted">0</span>
+          <div class="row-actions">
+            <span id="ch-count" class="muted">0</span>
+            <button id="btn-ch-clear" class="mini-btn danger" type="button">CLR</button>
+          </div>
         </div>
         <div id="channel-list" class="list-box"></div>
       </div>
@@ -188,10 +203,41 @@
 
       <div class="card">
         <div class="card-head">
+          <span>APRS Quick Composer (3-Way Send)</span>
+          <span id="comp-gps-badge" class="badge">AUTO</span>
+        </div>
+        <div class="form-grid">
+          <label>My Callsign-SSID<input id="comp-call" type="text" maxlength="9" placeholder="TA2TST-7" /></label>
+          <label>To Callsign (opt. DM)<input id="comp-to" type="text" maxlength="9" placeholder="Blank = Beacon/Status" /></label>
+        </div>
+        <div class="seg comp-gps-seg" id="comp-gps-seg">
+          <button data-cgps="auto" class="active" type="button">AUTO GPS</button>
+          <button data-cgps="phone" type="button">PHONE</button>
+          <button data-cgps="radio" type="button">RADIO</button>
+          <button data-cgps="none" type="button">NO GPS</button>
+        </div>
+        <div id="comp-gps-preview" class="muted small mono">GPS preview...</div>
+        <div id="comp-tpl-strip" class="peer-strip">
+          <button class="peer-pill" data-tpl="Check-In H9 OK" type="button">Check-In</button>
+          <button class="peer-pill" data-tpl="Mobil seyir halinde 73" type="button">Mobil</button>
+          <button class="peer-pill" data-tpl="Mola / QTH sabit" type="button">Mola</button>
+          <button class="peer-pill" data-tpl="ACIL YARDIM / SOS" type="button">ACIL SOS</button>
+        </div>
+        <input id="comp-msg" type="text" maxlength="67" placeholder="Message or status text..." />
+        <div class="comp-send-row">
+          <button id="btn-comp-rf" class="ctrl-btn primary" type="button">SEND RF</button>
+          <button id="btn-comp-net" class="ctrl-btn accent" type="button">aprs.fi (World)</button>
+          <button id="btn-comp-both" class="ctrl-btn" type="button">RF + aprs.fi</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <span>Saved QTH Presets</span>
           <div class="row-actions">
             <button id="btn-qth-capture" class="mini-btn" type="button">+ CAPTURE GPS</button>
             <button id="btn-qth-add" class="mini-btn" type="button">+ CUSTOM</button>
+            <button id="btn-qth-clear" class="mini-btn danger" type="button">CLR</button>
           </div>
         </div>
         <div id="qth-list" class="list-box compact"></div>
@@ -200,7 +246,10 @@
       <div class="card">
         <div class="card-head">
           <span>APRS Chat (WhatsApp Style)</span>
-          <button id="btn-chat-new" class="mini-btn" type="button">+ CALLSIGN</button>
+          <div class="row-actions">
+            <button id="btn-chat-new" class="mini-btn" type="button">+ CALLSIGN</button>
+            <button id="btn-chat-clear" class="mini-btn danger" type="button">CLR</button>
+          </div>
         </div>
         <div id="chat-peers" class="peer-strip"></div>
         <div id="chat-thread" class="chat-thread"></div>
@@ -213,11 +262,14 @@
       <div class="card">
         <div class="card-head">
           <span>Live Packet Feed</span>
-          <div class="seg small" id="aprs-flt-seg">
-            <button data-flt="ALL" class="active" type="button">ALL</button>
-            <button data-flt="POS" type="button">POS</button>
-            <button data-flt="MSG" type="button">MSG</button>
-            <button data-flt="WX" type="button">WX</button>
+          <div class="row-actions">
+            <div class="seg small" id="aprs-flt-seg">
+              <button data-flt="ALL" class="active" type="button">ALL</button>
+              <button data-flt="POS" type="button">POS</button>
+              <button data-flt="MSG" type="button">MSG</button>
+              <button data-flt="WX" type="button">WX</button>
+            </div>
+            <button id="btn-feed-clear" class="mini-btn danger" type="button">CLR</button>
           </div>
         </div>
         <div id="packet-feed" class="list-box"></div>
@@ -241,7 +293,13 @@
               <option value="5000">50.0 kHz</option>
             </select>
           </label>
-          <label>Threshold +<span id="scan-thresh-lbl">10</span> dB
+          <label>Modulation
+            <select id="scan-am">
+              <option value="0" selected>FM (Ham/PMR)</option>
+              <option value="1">AM (Airband)</option>
+            </select>
+          </label>
+          <label style="grid-column:span 2;">Threshold +<span id="scan-thresh-lbl">10</span> dB
             <input id="scan-thresh" type="range" min="4" max="28" value="10" />
           </label>
         </div>
@@ -249,6 +307,25 @@
           <span id="scan-status" class="muted">Idle — auto-calibrates RF floor on pass 1</span>
           <button id="btn-scan-clear" class="mini-btn" type="button">CLEAR HITS</button>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>CTCSS / DCS Tone Scan</span>
+          <div class="row-actions">
+            <button id="btn-tone-scan" class="mini-btn primary" type="button">SCAN TONE</button>
+            <button id="btn-tone-clear" class="mini-btn danger" type="button">CLR</button>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label>Frequency (MHz)<input id="tone-freq" type="number" step="0.005" value="145.500" /></label>
+          <label class="inline-chk" style="align-self:end; padding-bottom:7px;"><input id="tone-spk" type="checkbox" checked /> Monitor Speaker</label>
+        </div>
+        <div class="row-between">
+          <span id="tone-live" class="mono small" style="color:var(--cyan);">TONE: NONE | RSSI: -- dBm</span>
+          <button id="btn-tone-save" class="mini-btn accent" type="button">+ SAVE CH</button>
+        </div>
+        <div id="tone-list" class="list-box compact"></div>
       </div>
 
       <div class="card">
@@ -262,11 +339,17 @@
       <div class="card">
         <div class="card-head">
           <span>Scanner Skip List</span>
-          <span id="skip-count" class="muted">0</span>
+          <div class="row-actions">
+            <span id="skip-count" class="muted">0</span>
+            <button id="btn-skip-clear" class="mini-btn danger" type="button">CLR</button>
+          </div>
         </div>
         <div id="skip-list" class="peer-strip"></div>
       </div>
     </section>
+
+    <!-- DRAWER TOOL VIEW -->
+    <section id="tab-tool" class="tab scroll-tab"></section>
   </main>
 
   <nav id="tabbar">
@@ -396,7 +479,23 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <!-- SIDE DRAWER (YAN BAR) -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <aside id="side-drawer" class="drawer">
+      <div class="drawer-head">
+        <div>
+          <div style="font-weight:800; font-size:15px; color:var(--cyan);">H9 COMMAND</div>
+          <div class="muted small">Toolbox &amp; Amateur Radio Suite</div>
+        </div>
+        <button id="btn-drawer-close" class="icon-btn" type="button">&times;</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
   <script src="vendor/leaflet.js"></script>
   <script src="app.js"></script>
+  <script src="tools.js"></script>
+  <script src="tools_pro.js"></script>
 </body>
 </html>

@@ -69,7 +69,8 @@ enum {
     SPEC_CHUNK_BINS = 40u,
     SPEC_MAX_BINS = 240u,
     RING_BUF_MAX = 140u,
-    WIRE_MAX = 700u
+    WIRE_MAX = 320u,
+    PL_RAM_BYTES = 0x440u
 };
 
 enum {
@@ -142,15 +143,19 @@ struct pl_state {
     struct h9_kiss_frame rx_frame;
     uint8_t wire[WIRE_MAX];
     uint8_t ring_buf[RING_BUF_MAX];
-    uint8_t spec_bins[SPEC_CHUNK_BINS];
+    uint8_t spec_hdr[12u + SPEC_CHUNK_BINS];
     char nmea_line[84];
     uint32_t cur_freq, spec_start, spec_step, catch_prev_freq, catch_filter_tick;
     uint32_t status_tick, ui_tick, tx_tick, settle_units;
     uint16_t rx_reg30, spec_total, spec_pos, cur_tone, ring_len, nmea_len;
     uint8_t mode, cur_am, spk_on, tx_on, xport, usb_toggled, spec_am;
     uint8_t catch_band, catch_uhf, ring_esc, rssi_db, noise, dirty;
+    uint8_t ui_force;
     uint32_t rx_pkts, tx_pkts, aprs_cnt;
 };
+
+_Static_assert(sizeof(struct pl_state) <= PL_RAM_BYTES, "pl_state exceeds shared slot tail");
+#define PL_STATE_PTR ((struct pl_state *)(H9_SHARED_TOP - PL_RAM_BYTES))
 
 static uint32_t get_u32(const uint8_t *p)
 {
@@ -296,31 +301,39 @@ static unsigned active_xport(struct pl_state *st)
     return XPORT_NONE;
 }
 
-static unsigned encode_kiss_wire(uint8_t *out, unsigned cap, uint8_t cmd,
-                                 const uint8_t *data, unsigned len)
+static unsigned encode_kiss_prefixed(uint8_t *out, unsigned cap, uint8_t cmd,
+                                     const uint8_t *prefix, unsigned plen,
+                                     const uint8_t *data, unsigned len)
 {
     if (cap < 3u) return 0u;
     unsigned w = 0u;
     out[w++] = FEND;
     out[w++] = cmd;
-    for (unsigned i = 0u; i < len; ++i) {
-        uint8_t b = data[i];
-        unsigned need = (b == FEND || b == FESC) ? 2u : 1u;
-        if (w + need + 1u > cap) return 0u;
-        if (b == FEND) { out[w++] = FESC; out[w++] = TFEND; }
-        else if (b == FESC) { out[w++] = FESC; out[w++] = TFESC; }
-        else out[w++] = b;
+    for (unsigned s = 0u; s < 2u; ++s) {
+        const uint8_t *src = s ? data : prefix;
+        unsigned slen = s ? len : plen;
+        for (unsigned i = 0u; i < slen; ++i) {
+            uint8_t b = src[i];
+            unsigned need = (b == FEND || b == FESC) ? 2u : 1u;
+            if (w + need + 1u > cap) return 0u;
+            if (b == FEND) { out[w++] = FESC; out[w++] = TFEND; }
+            else if (b == FESC) { out[w++] = FESC; out[w++] = TFESC; }
+            else out[w++] = b;
+        }
     }
     out[w++] = FEND;
     return w;
 }
 
-static void send_kiss_frame(struct pl_state *st, uint8_t cmd, const uint8_t *data, unsigned len)
+static unsigned encode_kiss_wire(uint8_t *out, unsigned cap, uint8_t cmd,
+                                 const uint8_t *data, unsigned len)
 {
-    if (st->xport == XPORT_NONE || len > H9_KISS_MAX_AX25) return;
-    unsigned w = encode_kiss_wire(st->wire, sizeof st->wire, cmd, data, len);
-    if (!w) return;
+    return encode_kiss_prefixed(out, cap, cmd, 0, 0u, data, len);
+}
 
+static void tx_kiss_wire(struct pl_state *st, unsigned w)
+{
+    if (!w || st->xport == XPORT_NONE) return;
     if (st->xport == XPORT_USB) {
         unsigned off = 0u, retries = 0u;
         while (off < w && usb_available() && retries < 24u) {
@@ -347,13 +360,17 @@ static void send_kiss_frame(struct pl_state *st, uint8_t cmd, const uint8_t *dat
     st->dirty = 1u;
 }
 
+static void send_kiss_frame(struct pl_state *st, uint8_t cmd, const uint8_t *data, unsigned len)
+{
+    if (st->xport == XPORT_NONE || len > H9_KISS_MAX_AX25) return;
+    tx_kiss_wire(st, encode_kiss_wire(st->wire, sizeof st->wire, cmd, data, len));
+}
+
 static void send_hl(struct pl_state *st, uint8_t op, const uint8_t *body, unsigned blen)
 {
-    uint8_t buf[H9_KISS_MAX_HARDWARE];
-    if (blen + 3u > sizeof buf) return;
-    buf[0] = 'H'; buf[1] = 'L'; buf[2] = op;
-    if (blen) memcpy(buf + 3, body, blen);
-    send_kiss_frame(st, H9_KISS_SET_HARDWARE, buf, blen + 3u);
+    if (st->xport == XPORT_NONE || blen + 3u > H9_KISS_MAX_HARDWARE) return;
+    uint8_t hdr[3] = { 'H', 'L', op };
+    tx_kiss_wire(st, encode_kiss_prefixed(st->wire, sizeof st->wire, H9_KISS_SET_HARDWARE, hdr, 3u, body, blen));
 }
 
 static void send_status(struct pl_state *st)
@@ -697,16 +714,31 @@ static char *p_num(char *o, unsigned v, unsigned w)
     return o;
 }
 
+static char *p_pad(char *buf, char *end, unsigned width)
+{
+    while ((unsigned)(end - buf) < width) *end++ = ' ';
+    *end = 0;
+    return end;
+}
+
+static void draw_chrome(void)
+{
+    gfx_fill(0u, 0u, H9_WIDTH, H9_HEIGHT, UI_BG);
+    ui_title("PHONE LINK");
+    gfx_fill(0u, 16u, H9_WIDTH, 1u, UI_RULE);
+    gfx_text(UI_LEFT, 74u, "CONTROL FROM PHONE APP", 26u, 1u, UI_DIM, UI_BG);
+    gfx_text(UI_LEFT, 86u, "USB-C OTG OR BLE KISS", 26u, 1u, UI_DIM, UI_BG);
+    ui_footer("BACK:EXIT TO RADIO        ");
+}
+
 static void draw_ui(const struct pl_state *st)
 {
     static const char *const MNAMES[5] = { "IDLE ", "VFO  ", "SPEC ", "APRS ", "CATCH" };
     char buf[30], *p;
 
-    ui_title("PHONE LINK");
     const char *xs = st->xport == XPORT_USB ? "USB OK  " : st->xport == XPORT_BLE ? "BLE OK  " : "WAIT LNK";
     uint16_t xc = st->xport ? UI_OK : UI_ACCENT;
     gfx_text(108u, UI_TITLE_Y, xs, 8u, 1u, xc, UI_BG);
-    gfx_fill(0u, 16u, H9_WIDTH, 1u, UI_RULE);
 
     p = p_num(buf, (unsigned)(st->cur_freq / 100000u), 3u);
     *p++ = '.';
@@ -719,17 +751,13 @@ static void draw_ui(const struct pl_state *st)
 
     p = p_str(buf, "RX:"); p = p_num(p, st->rx_pkts, 1u);
     p = p_str(p, " TX:"); p = p_num(p, st->tx_pkts, 1u);
-    gfx_fill(0u, 46u, H9_WIDTH, 8u, UI_BG);
-    gfx_text(UI_LEFT, 46u, buf, 26u, 1u, UI_OK, UI_BG);
+    p_pad(buf, p, 24u);
+    gfx_text(UI_LEFT, 46u, buf, 24u, 1u, UI_OK, UI_BG);
 
     p = p_str(buf, "APRS:"); p = p_num(p, st->aprs_cnt, 1u);
     p = p_str(p, " SPK:"); p = p_str(p, st->spk_on ? "ON " : "OFF");
-    gfx_fill(0u, 58u, H9_WIDTH, 8u, UI_BG);
-    gfx_text(UI_LEFT, 58u, buf, 26u, 1u, UI_TEXT, UI_BG);
-
-    gfx_text(UI_LEFT, 74u, "CONTROL FROM PHONE APP", 26u, 1u, UI_DIM, UI_BG);
-    gfx_text(UI_LEFT, 86u, "USB-C OTG OR BLE KISS", 26u, 1u, UI_DIM, UI_BG);
-    ui_footer("BACK:EXIT TO RADIO        ");
+    p_pad(buf, p, 24u);
+    gfx_text(UI_LEFT, 58u, buf, 24u, 1u, UI_TEXT, UI_BG);
 }
 
 unsigned module_main(const struct h9_api *api, unsigned self)
@@ -737,69 +765,73 @@ unsigned module_main(const struct h9_api *api, unsigned self)
     (void)api; (void)self;
     if (pl_read_reg(0x30u) & TX_ON) return 0u;
 
-    struct pl_state st;
-    memset(&st, 0, sizeof st);
-    capture_radio(&st.saved);
-    st.cur_freq = clamp_rx(st.saved.freq);
-    st.cur_am = st.saved.mod ? 1u : 0u;
-    st.cur_tone = TONE_NONE;
-    st.mode = MODE_VFO;
-    st.settle_units = calibrate_ms() * 3u;
-    tune_vfo(&st, st.cur_freq, st.cur_am, 0u);
-    st.xport = (uint8_t)active_xport(&st);
+    struct pl_state *st = PL_STATE_PTR;
+    memset(st, 0, sizeof *st);
+    capture_radio(&st->saved);
+    st->cur_freq = clamp_rx(st->saved.freq);
+    st->cur_am = st->saved.mod ? 1u : 0u;
+    st->cur_tone = TONE_NONE;
+    st->mode = MODE_VFO;
+    st->settle_units = calibrate_ms() * 3u;
+    tune_vfo(st, st->cur_freq, st->cur_am, 0u);
+    st->xport = (uint8_t)active_xport(st);
 
-    gfx_fill(0u, 0u, H9_WIDTH, H9_HEIGHT, UI_BG);
-    draw_ui(&st);
+    draw_chrome();
+    draw_ui(st);
+    st->ui_tick = PL_TICK;
     gfx_wait_release();
 
     for (;;) {
         if (h9_key() == H9_KEY_BACK) break;
 
-        unsigned nx = active_xport(&st);
-        if (nx != st.xport) {
-            if (nx == XPORT_NONE) stop_ptt_if_active(&st);
-            st.xport = (uint8_t)nx;
-            if (nx != XPORT_NONE) send_status(&st);
-            st.dirty = 1u;
+        unsigned nx = active_xport(st);
+        if (nx != st->xport) {
+            if (nx == XPORT_NONE) stop_ptt_if_active(st);
+            st->xport = (uint8_t)nx;
+            if (nx != XPORT_NONE) send_status(st);
+            st->dirty = 1u;
+            st->ui_force = 1u;
         }
 
-        if (st.tx_on && (uint32_t)(PL_TICK - st.tx_tick) >= TX_WATCHDOG_TICKS)
-            stop_ptt_if_active(&st);
+        if (st->tx_on && (uint32_t)(PL_TICK - st->tx_tick) >= TX_WATCHDOG_TICKS) {
+            stop_ptt_if_active(st);
+            st->ui_force = 1u;
+        }
 
-        while (pop_kiss_in(&st))
-            handle_command(&st);
+        while (pop_kiss_in(st)) {
+            handle_command(st);
+            st->ui_force = 1u;
+        }
 
-        poll_hub_ring(&st);
+        poll_hub_ring(st);
 
-        if (st.mode == MODE_SPEC && !st.tx_on && st.xport != XPORT_NONE) {
-            unsigned batch = st.spec_total - st.spec_pos;
+        if (st->mode == MODE_SPEC && !st->tx_on && st->xport != XPORT_NONE) {
+            unsigned batch = st->spec_total - st->spec_pos;
             if (batch > SPEC_CHUNK_BINS) batch = SPEC_CHUNK_BINS;
             for (unsigned i = 0u; i < batch; ++i) {
-                uint32_t f = st.spec_start + (uint32_t)(st.spec_pos + i) * st.spec_step;
-                tune_spec_raw(&st, f);
-                st.spec_bins[i] = (uint8_t)read_db();
+                uint32_t f = st->spec_start + (uint32_t)(st->spec_pos + i) * st->spec_step;
+                tune_spec_raw(st, f);
+                st->spec_hdr[12u + i] = (uint8_t)read_db();
             }
-            uint8_t hdr[12 + SPEC_CHUNK_BINS];
-            put_u16(hdr, st.spec_pos);
-            put_u16(hdr + 2u, st.spec_total);
-            put_u32(hdr + 4u, st.spec_start);
-            put_u32(hdr + 8u, st.spec_step);
-            memcpy(hdr + 12u, st.spec_bins, batch);
-            send_hl(&st, RSP_SPEC_CHUNK, hdr, 12u + batch);
-            st.spec_pos = (uint16_t)(st.spec_pos + batch);
-            if (st.spec_pos >= st.spec_total) st.spec_pos = 0u;
-        } else if (st.mode == MODE_CATCH && !st.tx_on) {
+            put_u16(st->spec_hdr, st->spec_pos);
+            put_u16(st->spec_hdr + 2u, st->spec_total);
+            put_u32(st->spec_hdr + 4u, st->spec_start);
+            put_u32(st->spec_hdr + 8u, st->spec_step);
+            send_hl(st, RSP_SPEC_CHUNK, st->spec_hdr, 12u + batch);
+            st->spec_pos = (uint16_t)(st->spec_pos + batch);
+            if (st->spec_pos >= st->spec_total) st->spec_pos = 0u;
+        } else if (st->mode == MODE_CATCH && !st->tx_on) {
             unsigned up = pl_read_reg(0x0Du);
             if (!(up & 0x8000u)) {
                 uint32_t cand = ((up & 0x07FFu) << 16) | (pl_read_reg(0x0Eu) & 0xFFFFu);
                 pl_write_reg(0x32u, 0x0244u);
                 unsigned ok = (cand >= MIN_RX && cand <= MAX_RX);
-                if (ok && st.catch_band == 1u && cand > 29999999u) ok = 0u;
-                if (ok && st.catch_band == 2u && cand <= 29999999u) ok = 0u;
+                if (ok && st->catch_band == 1u && cand > 29999999u) ok = 0u;
+                if (ok && st->catch_band == 2u && cand <= 29999999u) ok = 0u;
                 if (ok) {
-                    uint32_t d = cand > st.catch_prev_freq ? cand - st.catch_prev_freq : st.catch_prev_freq - cand;
-                    if (st.catch_prev_freq && d <= 10u) {
-                        tune_vfo(&st, cand, 0u, 0u);
+                    uint32_t d = cand > st->catch_prev_freq ? cand - st->catch_prev_freq : st->catch_prev_freq - cand;
+                    if (st->catch_prev_freq && d <= 10u) {
+                        tune_vfo(st, cand, 0u, 0u);
                         h9_delay(3u);
                         unsigned db = read_db();
                         uint16_t t = observed_tone();
@@ -807,48 +839,50 @@ unsigned module_main(const struct h9_api *api, unsigned self)
                         put_u32(hit, cand);
                         put_u16(hit + 4u, t);
                         hit[6] = (uint8_t)db;
-                        send_hl(&st, RSP_CATCH_HIT, hit, 7u);
-                        st.catch_prev_freq = 0u;
-                        st.dirty = 1u;
+                        send_hl(st, RSP_CATCH_HIT, hit, 7u);
+                        st->catch_prev_freq = 0u;
+                        st->dirty = 1u;
+                        st->ui_force = 1u;
                     } else {
-                        st.catch_prev_freq = cand;
+                        st->catch_prev_freq = cand;
                     }
                 } else {
-                    st.catch_prev_freq = 0u;
+                    st->catch_prev_freq = 0u;
                 }
                 pl_write_reg(0x32u, 0x0245u);
             }
-            if (st.catch_band == 0u && (uint32_t)(PL_TICK - st.catch_filter_tick) >= 120u) {
-                st.catch_uhf ^= 1u;
-                st.catch_filter_tick = PL_TICK;
-                pl_filter(st.catch_uhf ? 43500000u : 14500000u);
+            if (st->catch_band == 0u && (uint32_t)(PL_TICK - st->catch_filter_tick) >= 120u) {
+                st->catch_uhf ^= 1u;
+                st->catch_filter_tick = PL_TICK;
+                pl_filter(st->catch_uhf ? 43500000u : 14500000u);
             }
             h9_delay(2u);
         } else {
             h9_delay(2u);
         }
 
-        if ((uint32_t)(PL_TICK - st.status_tick) >= 25u) {
-            st.status_tick = PL_TICK;
-            if (st.mode != MODE_SPEC && st.mode != MODE_CATCH) {
-                st.rssi_db = (uint8_t)read_db();
-                st.noise = (uint8_t)(pl_read_reg(0x65u) & 0x7Fu);
-                st.cur_tone = (!st.cur_am && st.mode == MODE_VFO && st.rssi_db >= 40u) ? observed_tone() : TONE_NONE;
+        if ((uint32_t)(PL_TICK - st->status_tick) >= 25u) {
+            st->status_tick = PL_TICK;
+            if (st->mode != MODE_SPEC && st->mode != MODE_CATCH) {
+                st->rssi_db = (uint8_t)read_db();
+                st->noise = (uint8_t)(pl_read_reg(0x65u) & 0x7Fu);
+                st->cur_tone = (!st->cur_am && st->mode == MODE_VFO && st->rssi_db >= 40u) ? observed_tone() : TONE_NONE;
             }
-            if (st.xport != XPORT_NONE) send_status(&st);
+            if (st->xport != XPORT_NONE) send_status(st);
         }
 
-        if (st.dirty && (uint32_t)(PL_TICK - st.ui_tick) >= 20u) {
-            st.ui_tick = PL_TICK;
-            st.dirty = 0u;
-            draw_ui(&st);
+        if (st->ui_force || (st->dirty && (uint32_t)(PL_TICK - st->ui_tick) >= 40u)) {
+            st->ui_tick = PL_TICK;
+            st->dirty = 0u;
+            st->ui_force = 0u;
+            draw_ui(st);
         }
     }
 
-    stop_ptt_if_active(&st);
-    if (st.usb_toggled && *PL_CTL_MAGIC_PTR == PL_CTL_MAGIC && pl_usb_kiss_mode(0u))
+    stop_ptt_if_active(st);
+    if (st->usb_toggled && *PL_CTL_MAGIC_PTR == PL_CTL_MAGIC && pl_usb_kiss_mode(0u))
         pl_usb_kiss_mode(1u);
-    restore_radio(&st.saved);
+    restore_radio(&st->saved);
     gfx_wait_release();
     return 0u;
 }

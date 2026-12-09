@@ -19,7 +19,8 @@ import build  # noqa: E402
 from pi32v2isa import elf  # noqa: E402
 
 LOAD = build.LOAD          # 0x29F00
-MAX_BYTES = 0x1FE0         # 8160 B (leaves 32 B for H9_REQUEST at 0x2BEE0)
+PL_RAM_BYTES = 0x440       # shared state tail below 0x2BEE0
+MAX_BYTES = 0x1FE0 - PL_RAM_BYTES  # 7072 B max code+rodata so state tail is untouched
 
 
 def compile_c_win(source: Path, out: Path) -> Path:

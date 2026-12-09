@@ -27,16 +27,29 @@
       aprsIsPort: 14580,
       passcode: "",
       autoIGate: false,
+      compGpsMode: "auto", // auto | phone | radio | none
+      specCustomStartMhz: 144.0,
+      specCustomEndMhz: 146.0,
+      specCustomBins: 120,
+      ttsAprs: false,
+      awayBot: false,
+      awayText: "Mobil QRT, mesaj alindi 73",
     },
+    streams: [
+      { name: "SomaFM Groove (Test Stream)", url: "https://ice1.somafm.com/groovesalad-128-mp3" },
+    ],
+    customRepeaters: [],
+    foxRays: [],
+    qsoLog: [],
     pktSeq: 1,
     stations: {}, // call -> { call, lat, lon, text, symCode, kind, wx, ts, track:[[lat,lon]] }
     packets: [],  // newest first
     chats: {},    // peer -> [{ dir:'in'|'out', text, ts, id, status:'SENT'|'ACK'|'REJ' }]
     activePeer: "",
     channels: [
-      { name: "APRS TR", freq10: 14480000, am: false },
-      { name: "2m CALL", freq10: 14550000, am: false },
-      { name: "PMR CH1", freq10: 44600625, am: false },
+      { name: "APRS TR", freq10: 14480000, am: false, toneLabel: "" },
+      { name: "2m CALL", freq10: 14550000, am: false, toneLabel: "" },
+      { name: "PMR CH1", freq10: 44600625, am: false, toneLabel: "" },
     ],
     qthPresets: [
       { name: "HOME", lat: 39.9208, lon: 32.8541 },
@@ -58,16 +71,24 @@
       sweeps: 0,
       lastTick: 0,
       cmap: "turbo",
+      tapFreq10: 0,
     },
     scan: {
       running: false,
       start10: 14400000,
       end10: 14600000,
       step10: 2500,
+      am: false,
       threshDb: 10,
       passes: 0,
       baseline: [],
       hits: {}, // freq10 -> { freq10, count, peakDb, lastTs }
+    },
+    toneScan: {
+      running: false,
+      freq10: 14550000,
+      lastTone: "NONE",
+      hits: [], // { freq10, toneLabel, rssiDb, time }
     },
     msgSeq: 1,
     bleFound: {},
@@ -107,6 +128,10 @@
         chats: state.chats,
         msgSeq: state.msgSeq,
         isRadiusKm: state.aprsIsRx.radiusKm,
+        streams: state.streams,
+        customRepeaters: state.customRepeaters,
+        foxRays: state.foxRays,
+        qsoLog: state.qsoLog,
       };
       Native.saveStateJson(JSON.stringify(payload));
     } catch (_) {}
@@ -124,6 +149,10 @@
       if (p.chats) state.chats = p.chats;
       if (p.msgSeq) state.msgSeq = p.msgSeq;
       if (p.isRadiusKm !== undefined) state.aprsIsRx.radiusKm = p.isRadiusKm;
+      if (Array.isArray(p.streams)) state.streams = p.streams;
+      if (Array.isArray(p.customRepeaters)) state.customRepeaters = p.customRepeaters;
+      if (Array.isArray(p.foxRays)) state.foxRays = p.foxRays;
+      if (Array.isArray(p.qsoLog)) state.qsoLog = p.qsoLog;
     } catch (_) {}
   }
 
@@ -234,11 +263,11 @@
       .map(
         (c, idx) => `<div class="list-row">
           <div class="list-row-main" data-ch-tune="${idx}">
-            <div class="list-row-title">${c.name} <span class="badge">${c.am ? "AM" : "FM"}</span></div>
+            <div class="list-row-title">${c.name} <span class="badge">${c.am ? "AM" : "FM"}</span>${c.toneLabel && c.toneLabel !== "NONE" ? `<span class="badge">${c.toneLabel}</span>` : ""}</div>
             <div class="list-row-sub mono">${fmtFreq(c.freq10)} MHz</div>
           </div>
           <button class="mini-btn primary" data-ch-tune="${idx}" type="button">TUNE</button>
-          <button class="mini-btn danger" data-ch-del="${idx}" type="button">DEL</button>
+          <button class="mini-btn danger" data-ch-del="${idx}" type="button">&times;</button>
         </div>`
       )
       .join("");
@@ -278,6 +307,8 @@
             <div class="list-row-sub">${h.rssiDb - 160} dBm &middot; ${h.time}</div>
           </div>
           <button class="mini-btn primary" data-catch-tune="${i}" type="button">LISTEN</button>
+          <button class="mini-btn accent" data-catch-save="${i}" type="button">SAVE</button>
+          <button class="mini-btn danger" data-catch-del="${i}" type="button">&times;</button>
         </div>`
       )
       .join("");
@@ -291,6 +322,27 @@
         Native && Native.tune(h.freq10, false, true);
         updateTopBar();
         updateRadioView();
+      })
+    );
+    box.querySelectorAll("[data-catch-save]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const h = state.catchHits[Number(b.dataset.catchSave)];
+        if (!h) return;
+        state.channels.push({
+          name: `CATCH ${fmtFreq(h.freq10).slice(0, 7)}`,
+          freq10: h.freq10,
+          am: false,
+          toneLabel: h.toneLabel || "",
+        });
+        persistState();
+        renderChannels();
+        toast(`Saved ${fmtFreq(h.freq10)}`);
+      })
+    );
+    box.querySelectorAll("[data-catch-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        state.catchHits.splice(Number(b.dataset.catchDel), 1);
+        renderCatchHits();
       })
     );
   }
@@ -582,7 +634,7 @@
     });
   }
 
-  function drawSpectrumFrame() {
+  function drawSpectrumFrame(advanceWaterfall = true) {
     resizeSpectrumCanvases();
     const cv = $("cv-spec");
     const wf = $("cv-water");
@@ -622,10 +674,14 @@
     ctx.stroke();
 
     // Live fill + trace (cyan)
+    let maxIdx = 0;
+    let maxVal = -1;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
+      const val = s.cur[i] ?? minDb;
+      if (val > maxVal) { maxVal = val; maxIdx = i; }
       const x = (i / (n - 1)) * W;
-      const y = toY(s.cur[i] ?? minDb);
+      const y = toY(val);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.strokeStyle = "#00e5ff";
@@ -640,13 +696,58 @@
     ctx.fillStyle = grad;
     ctx.fill();
 
+    // Live Peak Marker
+    const fStart = s.start10, fEnd = s.start10 + (n - 1) * s.step10;
+    const pkX = (maxIdx / Math.max(1, n - 1)) * W;
+    const pkY = toY(maxVal);
+    ctx.fillStyle = "#ffd60a";
+    ctx.beginPath();
+    ctx.moveTo(pkX, Math.max(12, pkY - 3));
+    ctx.lineTo(pkX - 4, Math.max(4, pkY - 10));
+    ctx.lineTo(pkX + 4, Math.max(4, pkY - 10));
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = "10px monospace";
+    const pkTxt = `PK ${fmtFreq(s.start10 + maxIdx * s.step10)} (${maxVal - 160}dBm)`;
+    ctx.fillText(pkTxt, Math.min(W - 140, Math.max(4, pkX - 50)), Math.max(12, pkY - 12));
+
+    // Selected Tap Cursor (crosshair dot + full waterfall hairline)
+    const curEl = $("spec-cursor");
+    if (s.tapFreq10 && s.tapFreq10 >= fStart && s.tapFreq10 <= fEnd && fEnd > fStart) {
+      const ratio = (s.tapFreq10 - fStart) / (fEnd - fStart);
+      const tx = ratio * W;
+      const binIdx = Math.min(n - 1, Math.max(0, Math.round(ratio * (n - 1))));
+      const selDb = (s.cur[binIdx] || minDb) - 160;
+      const ty = toY(s.cur[binIdx] || minDb);
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5, 0, Math.PI * 2);
+      ctx.fillStyle = "#ff4dff";
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      if (curEl) {
+        curEl.classList.remove("hidden");
+        curEl.style.left = `${(ratio * 100).toFixed(2)}%`;
+        const lbl = $("spec-cursor-lbl");
+        if (lbl) {
+          lbl.textContent = `${fmtFreq(s.tapFreq10)} (${selDb}dBm)`;
+          lbl.style.left = ratio > 0.65 ? "-125px" : "4px";
+        }
+      }
+    } else if (curEl) {
+      curEl.classList.add("hidden");
+    }
+
     // Freq axis labels
     ctx.fillStyle = "#8b9bb5";
     ctx.font = "10px monospace";
-    const fStart = s.start10, fEnd = s.start10 + (n - 1) * s.step10;
     ctx.fillText(fmtFreq(fStart), 4, H - 4);
     ctx.fillText(fmtFreq(Math.round((fStart + fEnd) / 2)), W / 2 - 28, H - 4);
     ctx.fillText(fmtFreq(fEnd), W - 58, H - 4);
+
+    if (!advanceWaterfall) return;
 
     // Waterfall scroll down 2px and paint new line
     const wctx = wf.getContext("2d");
@@ -665,10 +766,28 @@
     wctx.putImageData(row, 0, 0);
   }
 
+  function resolveSpectrumRange() {
+    const val = $("spec-preset").value;
+    if (val !== "custom") {
+      return val.split(",").map(Number);
+    }
+    let sMhz = Number($("spec-c-start").value || 144.0);
+    let eMhz = Number($("spec-c-end").value || 146.0);
+    sMhz = Math.max(18.0, Math.min(599.9, isNaN(sMhz) ? 144.0 : sMhz));
+    eMhz = Math.max(sMhz + 0.05, Math.min(600.0, isNaN(eMhz) ? sMhz + 2.0 : eMhz));
+    const bins = Math.max(24, Math.min(240, Math.round(Number($("spec-c-bins").value || 120))));
+    state.settings.specCustomStartMhz = sMhz;
+    state.settings.specCustomEndMhz = eMhz;
+    state.settings.specCustomBins = bins;
+    persistState();
+    return [Math.round(sMhz * 100000), Math.round(eMhz * 100000), bins];
+  }
+
   function startSpectrumFromPreset() {
     if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
     stopSmartScan(true);
-    const [a, b, bins] = $("spec-preset").value.split(",").map(Number);
+    stopToneScan(false);
+    const [a, b, bins] = resolveSpectrumRange();
     const step10 = Math.max(100, Math.round((b - a) / (bins - 1)));
     state.spec.start10 = a;
     state.spec.step10 = step10;
@@ -678,6 +797,7 @@
     state.spec.running = true;
     $("btn-spec-run").textContent = "STOP";
     $("btn-spec-run").classList.add("danger");
+    $("spec-tap-readout").textContent = `${fmtFreq(a)} - ${fmtFreq(a + (bins - 1) * step10)} MHz (${bins} bins)`;
     Native && Native.specStart(a, step10, bins, state.spec.am);
   }
 
@@ -692,6 +812,8 @@
   function stopSpectrumAndScan() {
     stopSpectrum(false);
     stopSmartScan(false);
+    stopToneScan(false);
+    window.H9Pro && window.H9Pro.stopRf && window.H9Pro.stopRf();
   }
 
   function bindSpectrumTap(cvId) {
@@ -700,13 +822,17 @@
       if (!s.bins) return;
       const rect = e.target.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const binIdx = Math.min(s.cur.length - 1, Math.max(0, Math.round(ratio * (s.bins - 1))));
       const f10 = Math.round(s.start10 + ratio * (s.bins - 1) * s.step10);
+      const binDb = (s.cur[binIdx] || 30) - 160;
+      s.tapFreq10 = f10;
+      drawSpectrumFrame(false);
       stopSpectrum(true);
       state.radio.freq10 = f10;
       state.radio.am = s.am;
       state.radio.spk = true;
       Native && Native.tune(f10, s.am, true);
-      $("spec-tap-readout").textContent = `Listening: ${fmtFreq(f10)} MHz (${s.am ? "AM" : "FM"})`;
+      $("spec-tap-readout").textContent = `Selected: ${fmtFreq(f10)} (${binDb} dBm, ${s.am ? "AM" : "FM"})`;
       updateTopBar();
       updateRadioView();
       toast(`Tuned ${fmtFreq(f10)} MHz`);
@@ -792,13 +918,53 @@
     );
   }
 
+  function resolveComposerGps() {
+    const mode = state.settings.compGpsMode || "auto";
+    if (mode === "none") return { mode, valid: false, none: true, src: "NO GPS" };
+    if (mode === "phone") return { ...state.phoneGps, mode, src: "PHONE" };
+    if (mode === "radio") return { ...state.radioGps, mode, src: "RADIO" };
+    if (state.phoneGps.valid) return { ...state.phoneGps, mode, src: "PHONE" };
+    if (state.radioGps.valid) return { ...state.radioGps, mode, src: "RADIO" };
+    return { valid: false, mode, src: "WAIT" };
+  }
+
+  function renderComposerUi() {
+    if ($("comp-call") && document.activeElement !== $("comp-call")) {
+      $("comp-call").value = state.settings.callsign || "";
+    }
+    const mode = state.settings.compGpsMode || "auto";
+    $("comp-gps-seg").querySelectorAll("button").forEach((b) =>
+      b.classList.toggle("active", b.dataset.cgps === mode)
+    );
+    const g = resolveComposerGps();
+    const badge = $("comp-gps-badge");
+    if (mode === "none") {
+      badge.textContent = "NO GPS";
+      badge.className = "badge";
+      $("comp-gps-preview").textContent = "Locationless mode: sends APRS Status (>) or DM (:CALL:) only";
+    } else if (g.valid) {
+      badge.textContent = `${g.src} OK`;
+      badge.className = "badge gps-ok";
+      $("comp-gps-preview").textContent = `${g.src}: ${g.lat.toFixed(5)}, ${g.lon.toFixed(5)}`;
+    } else {
+      badge.textContent = `${g.src} WAIT`;
+      badge.className = "badge gps-wait";
+      $("comp-gps-preview").textContent = `Waiting for ${mode.toUpperCase()} GPS fix (or pick NO GPS)`;
+    }
+  }
+
   function renderChat() {
     const peers = Object.keys(state.chats);
-    if (!state.activePeer && peers.length) state.activePeer = peers[0];
+    if (!state.chats[state.activePeer]) state.activePeer = peers[0] || "";
     const strip = $("chat-peers");
     strip.innerHTML = peers.length
       ? peers
-          .map((p) => `<button class="peer-pill ${p === state.activePeer ? "active" : ""}" data-peer="${p}" type="button">${p}</button>`)
+          .map(
+            (p) => `<span class="peer-chip ${p === state.activePeer ? "active" : ""}">
+              <button class="peer-chip-name" data-peer="${p}" type="button">${p}</button>
+              <button class="peer-chip-del" data-peer-del="${p}" type="button" title="Delete ${p}">&times;</button>
+            </span>`
+          )
           .join("")
       : `<span class="muted small">Tap + CALLSIGN or click a station on Map to message</span>`;
     strip.querySelectorAll("[data-peer]").forEach((b) =>
@@ -807,19 +973,42 @@
         renderChat();
       })
     );
+    strip.querySelectorAll("[data-peer-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const peer = b.dataset.peerDel;
+        delete state.chats[peer];
+        if (state.activePeer === peer) state.activePeer = Object.keys(state.chats)[0] || "";
+        persistState();
+        renderChat();
+        toast(`Deleted chat ${peer}`);
+      })
+    );
 
     const th = $("chat-thread");
     const msgs = state.chats[state.activePeer] || [];
     th.innerHTML = msgs.length
       ? msgs
           .map(
-            (m) => `<div class="bubble ${m.dir}">
+            (m, i) => `<div class="bubble ${m.dir}">
               <div>${m.text}</div>
-              <div class="bubble-meta"><span>${m.time}</span>${m.dir === "out" ? `<span class="badge">${m.status}</span>` : ""}</div>
+              <div class="bubble-meta">
+                <span>${m.time}</span>
+                ${m.dir === "out" ? `<span class="badge">${m.status}</span>` : ""}
+                <button class="bubble-del" data-msg-del="${i}" type="button">&times;</button>
+              </div>
             </div>`
           )
           .join("")
       : `<div class="muted small">No messages with ${state.activePeer || "..."} yet</div>`;
+    th.querySelectorAll("[data-msg-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const arr = state.chats[state.activePeer];
+        if (!arr) return;
+        arr.splice(Number(b.dataset.msgDel), 1);
+        persistState();
+        renderChat();
+      })
+    );
     th.scrollTop = th.scrollHeight;
   }
 
@@ -908,6 +1097,7 @@
               </div>
               <span class="muted small mono">${p.time}</span>
               ${upBtn}
+              <button class="mini-btn danger" data-pkt-del="${p.id}" type="button">&times;</button>
             </div>`;
           })
           .join("")
@@ -916,6 +1106,12 @@
       b.addEventListener("click", () => {
         const pkt = state.packets.find((x) => x.id === b.dataset.pktUp);
         if (pkt) uploadSinglePacket(pkt);
+      })
+    );
+    box.querySelectorAll("[data-pkt-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        state.packets = state.packets.filter((x) => x.id !== b.dataset.pktDel);
+        renderPacketFeed();
       })
     );
   }
@@ -991,25 +1187,126 @@
     renderChat();
   }
 
-  /* ---------------- SMART SCANNER ---------------- */
+  function sendAprsComposite(route) {
+    if (!Native) return;
+    const callVal = ($("comp-call").value || state.settings.callsign || "").toUpperCase().trim();
+    if (!callVal || callVal === "N0CALL") { toast("Enter a valid Callsign-SSID first"); return; }
+    if (callVal !== state.settings.callsign) {
+      state.settings.callsign = callVal;
+      persistState();
+      updateMeMarker();
+    }
+    const toCall = ($("comp-to").value || "").toUpperCase().trim();
+    const txt = ($("comp-msg").value || "").trim();
+    const gps = resolveComposerGps();
+    stopSpectrumAndScan();
+
+    let resStr = "";
+    let kind = "STS";
+    let lat = null;
+    let lon = null;
+    let bodySummary = txt;
+
+    if (toCall) {
+      if (!txt) { toast("Enter message text for DM"); return; }
+      const id = String((state.msgSeq++ % 99) + 1);
+      resStr = Native.sendAprsMessage(
+        state.settings.aprsFreq10,
+        callVal,
+        state.settings.path,
+        toCall,
+        txt,
+        id,
+        route,
+        state.settings.aprsIsHost || "euro.aprs2.net",
+        Number(state.settings.aprsIsPort || 14580),
+        state.settings.passcode || ""
+      );
+      kind = "MSG";
+      bodySummary = `-> ${toCall}: ${txt}`;
+    } else if (gps.none || (gps.mode !== "none" && !gps.valid)) {
+      if (gps.mode !== "none") {
+        toast(`${gps.mode.toUpperCase()} GPS not ready; switch to NO GPS or wait`);
+        return;
+      }
+      if (!txt) { toast("Enter status/message text for locationless TX"); return; }
+      resStr = Native.sendAprsStatus(
+        state.settings.aprsFreq10,
+        callVal,
+        state.settings.path,
+        txt,
+        route,
+        state.settings.aprsIsHost || "euro.aprs2.net",
+        Number(state.settings.aprsIsPort || 14580),
+        state.settings.passcode || ""
+      );
+      kind = "STS";
+    } else {
+      const sym = state.settings.sym || "/>";
+      const comment = txt || state.settings.comment;
+      lat = gps.lat;
+      lon = gps.lon;
+      resStr = Native.sendAprsPosition(
+        state.settings.aprsFreq10,
+        callVal,
+        state.settings.path,
+        lat,
+        lon,
+        sym[0],
+        sym[1],
+        comment,
+        route,
+        state.settings.aprsIsHost || "euro.aprs2.net",
+        Number(state.settings.aprsIsPort || 14580),
+        state.settings.passcode || ""
+      );
+      kind = "POS";
+      bodySummary = comment;
+    }
+
+    const res = JSON.parse(resStr || "{}");
+    if (!res.ok) { toast(res.error || "Send failed"); return; }
+    const time = new Date().toTimeString().slice(0, 5);
+    state.packets.unshift({
+      id: "tx" + (++state.pktSeq),
+      src: callVal,
+      kind,
+      source: route === "NET" ? "IS" : "RF",
+      lat,
+      lon,
+      text: bodySummary,
+      raw: res.tnc2 || "",
+      time,
+      isState: res.netQueued ? "WAIT" : "",
+    });
+    renderPacketFeed();
+    if (res.rfSent && res.netQueued) toast("Sent via RF + uploading to aprs.fi!");
+    else if (res.netQueued) toast(res.rfErr ? `aprs.fi OK (${res.rfErr})` : "Uploaded to aprs.fi (World)!");
+    else toast("Sent via RF!");
+  }
+
+  /* ---------------- SMART SCANNER + TONE SCAN ---------------- */
   function startSmartScan() {
     if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
     stopSpectrum(false);
+    stopToneScan(false);
     const s10 = Math.round(Number($("scan-start").value) * 100000);
     const e10 = Math.round(Number($("scan-end").value) * 100000);
     const step10 = Number($("scan-step").value);
+    const isAm = $("scan-am") && $("scan-am").value === "1";
     const bins = Math.min(240, Math.max(12, Math.floor((e10 - s10) / step10) + 1));
     state.scan.start10 = s10;
     state.scan.end10 = s10 + (bins - 1) * step10;
     state.scan.step10 = step10;
+    state.scan.am = isAm;
     state.scan.threshDb = Number($("scan-thresh").value);
     state.scan.passes = 0;
     state.scan.baseline = new Array(bins).fill(120);
     state.scan.running = true;
     $("btn-scan-run").textContent = "STOP SCAN";
     $("btn-scan-run").classList.add("danger");
-    $("scan-status").textContent = "Pass 1: calibrating noise floor...";
-    Native && Native.specStart(s10, step10, bins, false);
+    $("scan-status").textContent = `Pass 1 (${isAm ? "AM" : "FM"}): calibrating noise floor...`;
+    Native && Native.specStart(s10, step10, bins, isAm);
   }
 
   function stopSmartScan(sendCmd = true) {
@@ -1030,11 +1327,13 @@
           .map(
             (h) => `<div class="list-row">
               <div class="list-row-main">
-                <div class="list-row-title mono">${fmtFreq(h.freq10)} MHz <span class="badge">${h.count}x</span></div>
+                <div class="list-row-title mono">${fmtFreq(h.freq10)} <span class="badge">${h.am ? "AM" : "FM"}</span> <span class="badge">${h.count}x</span></div>
                 <div class="list-row-sub">Peak ${h.peakDb - 160} dBm &middot; ${h.lastTs}</div>
               </div>
               <button class="mini-btn primary" data-sc-tune="${h.freq10}" type="button">TUNE</button>
+              <button class="mini-btn accent" data-sc-tone="${h.freq10}" type="button">TONE</button>
               <button class="mini-btn danger" data-sc-skip="${h.freq10}" type="button">SKIP</button>
+              <button class="mini-btn danger" data-sc-del="${h.freq10}" type="button">&times;</button>
             </div>`
           )
           .join("")
@@ -1043,14 +1342,23 @@
     box.querySelectorAll("[data-sc-tune]").forEach((b) =>
       b.addEventListener("click", () => {
         const f10 = Number(b.dataset.scTune);
+        const hit = state.scan.hits[f10];
+        const useAm = !!(hit && hit.am);
         stopSmartScan(true);
         state.radio.freq10 = f10;
-        state.radio.am = false;
+        state.radio.am = useAm;
         state.radio.spk = true;
-        Native && Native.tune(f10, false, true);
+        Native && Native.tune(f10, useAm, true);
         switchTab("radio");
         updateTopBar();
         updateRadioView();
+      })
+    );
+    box.querySelectorAll("[data-sc-tone]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const f10 = Number(b.dataset.scTone);
+        $("tone-freq").value = (f10 / 100000).toFixed(5);
+        startToneScan();
       })
     );
     box.querySelectorAll("[data-sc-skip]").forEach((b) =>
@@ -1061,6 +1369,81 @@
         persistState();
         renderScanHits();
         renderSkipList();
+      })
+    );
+    box.querySelectorAll("[data-sc-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        delete state.scan.hits[Number(b.dataset.scDel)];
+        renderScanHits();
+      })
+    );
+  }
+
+  function startToneScan() {
+    if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
+    stopSpectrum(false);
+    stopSmartScan(false);
+    const f10 = Math.round(Number($("tone-freq").value || 145.5) * 100000);
+    if (f10 < 1800000 || f10 > 60000000 || isNaN(f10)) { toast("Out of 18-600 MHz range"); return; }
+    const spk = $("tone-spk") ? $("tone-spk").checked : true;
+    state.toneScan.freq10 = f10;
+    state.toneScan.lastTone = "NONE";
+    state.toneScan.running = true;
+    state.radio.freq10 = f10;
+    state.radio.am = false;
+    state.radio.spk = spk;
+    $("btn-tone-scan").textContent = "STOP TONE";
+    $("btn-tone-scan").classList.add("danger");
+    $("tone-live").textContent = `Listening ${fmtFreq(f10)} FM... waiting for CTCSS/DCS`;
+    Native && Native.tune(f10, false, spk);
+    updateTopBar();
+    updateRadioView();
+  }
+
+  function stopToneScan(mute = false) {
+    if (!state.toneScan.running) return;
+    state.toneScan.running = false;
+    $("btn-tone-scan").textContent = "SCAN TONE";
+    $("btn-tone-scan").classList.remove("danger");
+    if (mute && Native) Native.setAudio(false);
+  }
+
+  function renderToneScanHits() {
+    const box = $("tone-list");
+    if (!box) return;
+    box.innerHTML = state.toneScan.hits.length
+      ? state.toneScan.hits
+          .map(
+            (h, i) => `<div class="list-row">
+              <div class="list-row-main">
+                <div class="list-row-title mono">${fmtFreq(h.freq10)} <span class="badge">${h.toneLabel}</span></div>
+                <div class="list-row-sub">${h.rssiDb - 160} dBm &middot; ${h.time}</div>
+              </div>
+              <button class="mini-btn accent" data-tone-save="${i}" type="button">SAVE</button>
+              <button class="mini-btn danger" data-tone-del="${i}" type="button">&times;</button>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">Set active FM freq & tap SCAN TONE to decode CTCSS/DCS</div>`;
+    box.querySelectorAll("[data-tone-save]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const h = state.toneScan.hits[Number(b.dataset.toneSave)];
+        if (!h) return;
+        state.channels.push({
+          name: `${h.toneLabel} ${fmtFreq(h.freq10).slice(0, 7)}`,
+          freq10: h.freq10,
+          am: false,
+          toneLabel: h.toneLabel,
+        });
+        persistState();
+        renderChannels();
+        toast(`Saved ${fmtFreq(h.freq10)} (${h.toneLabel})`);
+      })
+    );
+    box.querySelectorAll("[data-tone-del]").forEach((b) =>
+      b.addEventListener("click", () => {
+        state.toneScan.hits.splice(Number(b.dataset.toneDel), 1);
+        renderToneScanHits();
       })
     );
   }
@@ -1095,7 +1478,9 @@
           state.usbName = d.usbName || "TD-H9";
           updateTopBar();
           updateRadioView();
-          $("conn-usb-info").textContent = state.usbPresent ? `USB Ready: ${state.usbName}` : "USB-C OTG not detected";
+          $("conn-usb-info").textContent = state.usbPresent
+            ? `USB Ready: ${state.usbName}${state.statusText ? " · " + state.statusText : ""}`
+            : (state.statusText && state.statusText !== "Offline" ? state.statusText : "USB-C OTG not detected");
           break;
         case "phone_gps":
           state.phoneGps = {
@@ -1108,6 +1493,7 @@
           };
           updateTopBar();
           renderAprsBanner();
+          renderComposerUi();
           renderGpsModal();
           updateMeMarker();
           break;
@@ -1124,6 +1510,7 @@
             renderAprsBanner();
             updateMeMarker();
           }
+          renderComposerUi();
           renderGpsModal();
           break;
         case "aprs_is_result":
@@ -1141,6 +1528,24 @@
           state.radio = { ...state.radio, ...d };
           updateTopBar();
           updateRadioView();
+          if (state.toneScan.running) {
+            const tl = d.toneLabel || "NONE";
+            $("tone-live").textContent = `TONE: ${tl} | RSSI: ${d.rssiDb - 160} dBm`;
+            if (tl !== "NONE" && tl !== state.toneScan.lastTone) {
+              state.toneScan.lastTone = tl;
+              const hit = { freq10: d.freq10 || state.toneScan.freq10, toneLabel: tl, rssiDb: d.rssiDb, time: new Date().toTimeString().slice(0, 8) };
+              if (!state.toneScan.hits.some((x) => x.freq10 === hit.freq10 && x.toneLabel === hit.toneLabel)) {
+                state.toneScan.hits.unshift(hit);
+                state.toneScan.hits = state.toneScan.hits.slice(0, 20);
+                renderToneScanHits();
+                toast(`Tone Locked: ${tl}`);
+              }
+            } else if (tl === "NONE") {
+              state.toneScan.lastTone = "NONE";
+            }
+          }
+          window.H9Tools && window.H9Tools.onEvent && window.H9Tools.onEvent(ev);
+          window.H9Pro && window.H9Pro.onEvent && window.H9Pro.onEvent(ev);
           break;
         case "tx_ack":
           if (!d.ok) toast(`TX rejected (code ${d.code})`);
@@ -1182,10 +1587,11 @@
                 } else if (bins[i] >= state.scan.baseline[idx] + thresh) {
                   const f10 = d.start10 + idx * d.step10;
                   if (!state.skipList.includes(f10)) {
-                    const prev = state.scan.hits[f10] || { freq10: f10, count: 0, peakDb: 0, lastTs: "" };
+                    const prev = state.scan.hits[f10] || { freq10: f10, count: 0, peakDb: 0, lastTs: "", am: state.scan.am };
                     prev.count += 1;
                     prev.peakDb = Math.max(prev.peakDb, bins[i]);
                     prev.lastTs = new Date().toTimeString().slice(0, 8);
+                    prev.am = state.scan.am;
                     state.scan.hits[f10] = prev;
                   }
                 }
@@ -1199,10 +1605,17 @@
               renderScanHits();
             }
           }
+          window.H9Pro && window.H9Pro.onEvent && window.H9Pro.onEvent(ev);
           break;
         }
         case "iss":
           renderIssOnMap(d);
+          break;
+        case "sat_passes":
+        case "solar_weather":
+        case "tile_prefetch":
+          window.H9Tools && window.H9Tools.onEvent && window.H9Tools.onEvent(ev);
+          window.H9Pro && window.H9Pro.onEvent && window.H9Pro.onEvent(ev);
           break;
         case "aprs_is_rx_state":
           state.aprsIsRx.connected = !!d.connected;
@@ -1254,7 +1667,13 @@
             }
             persistState();
             renderChat();
+            window.H9Pro && window.H9Pro.onIncomingMsg && window.H9Pro.onIncomingMsg(d);
           }
+          if (state.settings.ttsAprs && Native && Native.speakText && d.source === "RF" && d.text) {
+            Native.speakText(`APRS ${d.src}, ${d.text}`);
+          }
+          window.H9Tools && window.H9Tools.onEvent && window.H9Tools.onEvent(ev);
+          window.H9Pro && window.H9Pro.onEvent && window.H9Pro.onEvent(ev);
           break;
         }
         case "ble_device": {
@@ -1309,8 +1728,11 @@
     document.querySelectorAll("#tabbar button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
     document.querySelectorAll(".close-modal").forEach((b) => (b.onclick = closeAllModals));
 
-    $("btn-conn").onclick = () => $("modal-conn").classList.remove("hidden");
-    $("btn-usb-conn").onclick = () => { Native && Native.connectUsb(); closeAllModals(); };
+    $("btn-conn").onclick = () => { Native && Native.refreshTransport && Native.refreshTransport(); $("modal-conn").classList.remove("hidden"); };
+    $("btn-usb-conn").onclick = () => {
+      Native && Native.connectUsb();
+      setTimeout(() => state.statusText && toast(state.statusText), 150);
+    };
     $("btn-ble-scan").onclick = () => {
       state.bleFound = {};
       $("ble-list").innerHTML = `<div class="muted small">Scanning BLE devices...</div>`;
@@ -1427,7 +1849,16 @@
 
     // Spectrum
     $("btn-spec-run").onclick = () => (state.spec.running ? stopSpectrum(true) : startSpectrumFromPreset());
-    $("spec-preset").onchange = () => state.spec.running && startSpectrumFromPreset();
+    $("spec-preset").onchange = () => {
+      const isCustom = $("spec-preset").value === "custom";
+      $("spec-custom-bar").classList.toggle("hidden", !isCustom);
+      if (state.spec.running && !isCustom) startSpectrumFromPreset();
+    };
+    $("btn-spec-rng").onclick = () => $("spec-custom-bar").classList.toggle("hidden");
+    $("btn-spec-apply").onclick = () => {
+      $("spec-preset").value = "custom";
+      startSpectrumFromPreset();
+    };
     $("spec-cmap").onchange = () => { state.spec.cmap = $("spec-cmap").value; };
     $("btn-spec-am").onclick = () => {
       state.spec.am = !state.spec.am;
@@ -1604,11 +2035,198 @@
       })
     );
 
-    // Scanner
+    $("btn-catch-clear").onclick = () => { state.catchHits = []; renderCatchHits(); };
+    $("btn-ch-clear").onclick = () => { state.channels = []; persistState(); renderChannels(); };
+
+    // APRS Composer + Clear buttons
+    $("comp-call").onchange = () => {
+      const c = ($("comp-call").value || "").toUpperCase().trim();
+      if (c) {
+        state.settings.callsign = c;
+        persistState();
+        updateMeMarker();
+      }
+    };
+    $("comp-gps-seg").querySelectorAll("button").forEach((b) =>
+      b.addEventListener("click", () => {
+        state.settings.compGpsMode = b.dataset.cgps;
+        persistState();
+        renderComposerUi();
+      })
+    );
+    $("btn-comp-rf").onclick = () => sendAprsComposite("RF");
+    $("btn-comp-net").onclick = () => sendAprsComposite("NET");
+    $("btn-comp-both").onclick = () => sendAprsComposite("BOTH");
+    $("comp-tpl-strip").querySelectorAll("[data-tpl]").forEach((b) =>
+      b.addEventListener("click", () => { $("comp-msg").value = b.dataset.tpl; })
+    );
+    $("btn-map-grayline").onclick = () => window.H9App.mapApi.toggleGrayline();
+
+    $("btn-qth-clear").onclick = () => { state.qthPresets = []; persistState(); renderQthPresets(); };
+    $("btn-chat-clear").onclick = () => { state.chats = {}; state.activePeer = ""; persistState(); renderChat(); };
+    $("btn-feed-clear").onclick = () => { state.packets = []; renderPacketFeed(); };
+
+    // Scanner + Tone Scan
     $("scan-thresh").oninput = () => { $("scan-thresh-lbl").textContent = $("scan-thresh").value; };
     $("btn-scan-run").onclick = () => (state.scan.running ? stopSmartScan(true) : startSmartScan());
     $("btn-scan-clear").onclick = () => { state.scan.hits = {}; renderScanHits(); };
+    $("btn-skip-clear").onclick = () => { state.skipList = []; persistState(); renderSkipList(); };
+    $("btn-tone-scan").onclick = () => (state.toneScan.running ? stopToneScan(true) : startToneScan());
+    $("btn-tone-clear").onclick = () => { state.toneScan.hits = []; renderToneScanHits(); };
+    $("btn-tone-save").onclick = () => {
+      const f10 = Math.round(Number($("tone-freq").value || 145.5) * 100000);
+      const tl = state.radio.toneLabel && state.radio.toneLabel !== "NONE" ? state.radio.toneLabel : "";
+      state.channels.push({ name: `${tl || "FM"} ${fmtFreq(f10).slice(0, 7)}`, freq10: f10, am: false, toneLabel: tl });
+      persistState();
+      renderChannels();
+      toast(`Saved ${fmtFreq(f10)} ${tl ? "(" + tl + ")" : ""}`);
+    };
   }
+
+  let graylineLayer = null;
+  let foxLayer = null;
+
+  function computeTerminatorLatLon() {
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), 0, 0));
+    const doy = (now - start) / 86400000;
+    const decl = 23.44 * Math.sin((2 * Math.PI / 365) * (doy - 81)) * Math.PI / 180;
+    const utcHours = now.getUTCHours() + now.getUTCMinutes() / 60 + now.getUTCSeconds() / 3600;
+    const subLon = -15 * (utcHours - 12);
+    const pts = [];
+    for (let lon = -180; lon <= 180; lon += 4) {
+      const ha = (lon - subLon) * Math.PI / 180;
+      const lat = Math.atan(-Math.cos(ha) / Math.tan(decl || 0.001)) * 180 / Math.PI;
+      pts.push([Math.max(-85, Math.min(85, lat)), lon]);
+    }
+    const nightPole = decl >= 0 ? -85 : 85;
+    return [...pts, [nightPole, 180], [nightPole, -180]];
+  }
+
+  function destinationLatLon(lat, lon, brgDeg, distKm) {
+    const R = 6371.0;
+    const b = brgDeg * Math.PI / 180;
+    const f1 = lat * Math.PI / 180;
+    const l1 = lon * Math.PI / 180;
+    const d = distKm / R;
+    const f2 = Math.asin(Math.sin(f1) * Math.cos(d) + Math.cos(f1) * Math.sin(d) * Math.cos(b));
+    const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(f1), Math.cos(d) - Math.sin(f1) * Math.sin(f2));
+    return [f2 * 180 / Math.PI, ((l2 * 180 / Math.PI + 540) % 360) - 180];
+  }
+
+  function intersectRays(r1, r2) {
+    // Planar tangent approximation near observer (high accuracy <200km)
+    const lat0 = (r1.lat + r2.lat) / 2;
+    const kx = 111.32 * Math.cos(lat0 * Math.PI / 180);
+    const ky = 111.32;
+    const x1 = r1.lon * kx, y1 = r1.lat * ky;
+    const x2 = r2.lon * kx, y2 = r2.lat * ky;
+    const dx1 = Math.sin(r1.brg * Math.PI / 180), dy1 = Math.cos(r1.brg * Math.PI / 180);
+    const dx2 = Math.sin(r2.brg * Math.PI / 180), dy2 = Math.cos(r2.brg * Math.PI / 180);
+    const det = dx1 * dy2 - dy1 * dx2;
+    if (Math.abs(det) < 0.05) return null;
+    const t = ((x2 - x1) * dy2 - (y2 - y1) * dx2) / det;
+    const u = ((x2 - x1) * dy1 - (y2 - y1) * dx1) / det;
+    if (t <= 0 || u <= 0 || t > 150 || u > 150) return null;
+    return { lat: (y1 + t * dy1) / ky, lon: (x1 + t * dx1) / kx };
+  }
+
+  function renderFoxRaysOnMap() {
+    if (!map) return;
+    if (foxLayer) { map.removeLayer(foxLayer); foxLayer = null; }
+    const rays = state.foxRays || [];
+    if (!rays.length) return;
+    const layers = [];
+    rays.forEach((r, idx) => {
+      const end = destinationLatLon(r.lat, r.lon, r.brg, 25);
+      layers.push(L.polyline([[r.lat, r.lon], end], { color: "#ff9900", weight: 2.2, dashArray: "6 4" }));
+      layers.push(L.circleMarker([r.lat, r.lon], { radius: 4, color: "#ff9900", fillOpacity: 0.9 }).bindPopup(`Ray #${idx + 1}: ${r.brg}° (${r.rssiDb - 160} dBm)`));
+    });
+    const hits = [];
+    for (let i = 0; i < rays.length; i++) {
+      for (let j = i + 1; j < rays.length; j++) {
+        const pt = intersectRays(rays[i], rays[j]);
+        if (pt) hits.push(pt);
+      }
+    }
+    if (hits.length) {
+      const avgLat = hits.reduce((a, b) => a + b.lat, 0) / hits.length;
+      const avgLon = hits.reduce((a, b) => a + b.lon, 0) / hits.length;
+      const icon = L.divIcon({ className: "", html: `<div class="aprs-pin custom">FOX FIX</div>` });
+      layers.push(L.marker([avgLat, avgLon], { icon }).bindPopup(`Triangulated: ${avgLat.toFixed(5)}, ${avgLon.toFixed(5)}`));
+    }
+    foxLayer = L.layerGroup(layers).addTo(map);
+  }
+
+  window.H9App = {
+    state,
+    $,
+    fmtFreq,
+    isTxSafe,
+    activeGps,
+    haversineKm,
+    toast,
+    persistState,
+    switchTab,
+    openPrompt,
+    closePrompt,
+    stopSpectrumAndScan,
+    mapApi: {
+      toggleGrayline() {
+        if (!map) return;
+        if (graylineLayer) {
+          map.removeLayer(graylineLayer);
+          graylineLayer = null;
+          $("btn-map-grayline") && $("btn-map-grayline").classList.remove("accent");
+          toast("Grayline OFF");
+        } else {
+          graylineLayer = L.polygon(computeTerminatorLatLon(), {
+            color: "#ffd60a", weight: 1.2, fillColor: "#040814", fillOpacity: 0.42, interactive: false,
+          }).addTo(map);
+          $("btn-map-grayline") && $("btn-map-grayline").classList.add("accent");
+          toast("Day/Night Grayline ON");
+        }
+      },
+      renderFoxRays: renderFoxRaysOnMap,
+      intersectRays,
+      getCenter() {
+        if (map) {
+          const c = map.getCenter();
+          return { lat: c.lat, lon: c.lng };
+        }
+        const g = activeGps();
+        return { lat: g.lat || 39.9208, lon: g.lon || 32.8541 };
+      },
+      exportGpx() {
+        const wpts = Object.values(state.stations).filter((s) => s.lat != null && s.lon != null);
+        return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="H9Command">\n` +
+          wpts.map((s) => `  <wpt lat="${s.lat.toFixed(5)}" lon="${s.lon.toFixed(5)}"><name>${s.call}</name><desc>${(s.text || "").replace(/[<>&]/g, "")}</desc></wpt>`).join("\n") +
+          "\n" +
+          wpts.filter((s) => (s.track || []).length > 1).map((s) =>
+            `  <trk><name>${s.call}</name><trkseg>` + s.track.map(([la, lo]) => `<trkpt lat="${la.toFixed(5)}" lon="${lo.toFixed(5)}"/>`).join("") + `</trkseg></trk>`
+          ).join("\n") +
+          `\n</gpx>`;
+      },
+    },
+    renderAll: () => {
+      updateTopBar();
+      updateRadioView();
+      renderChannels();
+      renderCatchHits();
+      renderAprsBanner();
+      renderComposerUi();
+      renderRouteUi();
+      renderAprsIsRxUi();
+      renderGpsModal();
+      renderQthPresets();
+      renderChat();
+      renderPacketFeed();
+      renderScanHits();
+      renderSkipList();
+      renderToneScanHits();
+      renderFoxRaysOnMap();
+    },
+  };
 
   function boot() {
     if (Native) {
@@ -1622,21 +2240,13 @@
         loadPersisted(cfg.savedState);
       } catch (_) {}
     }
+    $("spec-c-start").value = Number(state.settings.specCustomStartMhz || 144.0).toFixed(3);
+    $("spec-c-end").value = Number(state.settings.specCustomEndMhz || 146.0).toFixed(3);
+    $("spec-c-bins").value = String(state.settings.specCustomBins || 120);
     setupListeners();
     initMap();
-    updateTopBar();
-    updateRadioView();
-    renderChannels();
-    renderCatchHits();
-    renderAprsBanner();
-    renderRouteUi();
-    renderAprsIsRxUi();
-    renderGpsModal();
-    renderQthPresets();
-    renderChat();
-    renderPacketFeed();
-    renderScanHits();
-    renderSkipList();
+    window.H9App.renderAll();
+    window.H9Tools && window.H9Tools.init && window.H9Tools.init();
   }
 
   document.addEventListener("DOMContentLoaded", boot);

@@ -30,4 +30,14 @@ class IssTrackerTest {
         val far = IssTracker.computeLookAngles(39.9208, 32.8541, -39.9208, -147.1459, 420.0)
         assertTrue("antipodal pass must be below horizon: ${far.elDeg}", far.elDeg < -40.0)
     }
+
+    @Test
+    fun dopplerAndPassPredictionProduceReasonableValues() {
+        val tle = IssTracker.parseTle(IssTracker.DEFAULT_TLE)!!
+        val passes = IssTracker.predictPasses(tle, 39.9208, 32.8541, 1796817600.0, 24)
+        assertTrue("expected at least 1 ISS pass in 24h", passes.isNotEmpty())
+        assertTrue("pass LOS must be after AOS", passes.all { it.losUtc > it.aosUtc && it.maxEl >= 5.0 })
+        val (dDown, _) = IssTracker.computeDopplerHz(tle, 39.9208, 32.8541, 1796817600.0, 145.800, 145.990)
+        assertTrue("VHF Doppler shift must stay within +/-4 kHz", kotlin.math.abs(dDown) < 4000.0)
+    }
 }

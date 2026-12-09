@@ -48,8 +48,9 @@ class UsbSerialTransport(
     fun hasPermission(device: UsbDevice): Boolean = usbManager.hasPermission(device)
 
     fun requestPermission(device: UsbDevice) {
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
         val flags = PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
+        val pi = PendingIntent.getBroadcast(context, 0, intent, flags)
         usbManager.requestPermission(device, pi)
     }
 
@@ -57,7 +58,8 @@ class UsbSerialTransport(
 
     fun connect(device: UsbDevice? = findH9Device()): Boolean {
         if (device == null) {
-            onState(false, "No USB-C TD-H9 device detected")
+            val count = usbManager.deviceList.size
+            onState(false, if (count == 0) "No USB OTG device attached" else "No TD-H9 CDC device ($count USB found)")
             return false
         }
         if (!usbManager.hasPermission(device)) {
@@ -73,34 +75,56 @@ class UsbSerialTransport(
             return false
         }
 
+        var commIf: UsbInterface? = null
+        var dataIf: UsbInterface? = null
         var foundIn: UsbEndpoint? = null
         var foundOut: UsbEndpoint? = null
-        var commIfIdx = 0
 
         for (i in 0 until device.interfaceCount) {
             val intf = device.getInterface(i)
-            if (intf.interfaceClass == UsbConstants.USB_CLASS_COMM) {
-                commIfIdx = intf.id
+            if (intf.interfaceClass == UsbConstants.USB_CLASS_COMM && commIf == null) {
+                commIf = intf
             }
-            if (conn.claimInterface(intf, true)) {
-                claimed.add(intf)
-                for (e in 0 until intf.endpointCount) {
-                    val ep = intf.getEndpoint(e)
-                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
-                        if (ep.direction == UsbConstants.USB_DIR_IN && foundIn == null) foundIn = ep
-                        if (ep.direction == UsbConstants.USB_DIR_OUT && foundOut == null) foundOut = ep
-                    }
+            var inEp: UsbEndpoint? = null
+            var outEp: UsbEndpoint? = null
+            for (e in 0 until intf.endpointCount) {
+                val ep = intf.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                    if (ep.direction == UsbConstants.USB_DIR_IN && inEp == null) inEp = ep
+                    if (ep.direction == UsbConstants.USB_DIR_OUT && outEp == null) outEp = ep
+                }
+            }
+            if (inEp != null && outEp != null) {
+                if (intf.interfaceClass == UsbConstants.USB_CLASS_CDC_DATA) {
+                    dataIf = intf
+                    foundIn = inEp
+                    foundOut = outEp
+                    break
+                } else if (dataIf == null) {
+                    dataIf = intf
+                    foundIn = inEp
+                    foundOut = outEp
                 }
             }
         }
 
-        if (foundIn == null || foundOut == null) {
-            claimed.forEach { runCatching { conn.releaseInterface(it) } }
-            claimed.clear()
+        if (dataIf == null || foundIn == null || foundOut == null) {
             conn.close()
-            onState(false, "USB CDC bulk endpoints not found")
+            onState(false, "USB CDC bulk endpoints not found (${device.interfaceCount} ifaces)")
             return false
         }
+
+        if (!conn.claimInterface(dataIf, true)) {
+            conn.close()
+            onState(false, "Failed to claim USB CDC data interface ${dataIf.id}")
+            return false
+        }
+        claimed.add(dataIf)
+
+        if (commIf != null && commIf.id != dataIf.id && conn.claimInterface(commIf, true)) {
+            claimed.add(commIf)
+        }
+        val commIfIdx = commIf?.id ?: dataIf.id
 
         // CDC SET_LINE_CODING: 115200 baud, 1 stop bit, no parity, 8 data bits
         val lineCoding = byteArrayOf(0x00, 0xC2.toByte(), 0x01, 0x00, 0x00, 0x00, 0x08)
@@ -114,8 +138,9 @@ class UsbSerialTransport(
         framer.reset()
         running.set(true)
 
+        val readBufSize = foundIn.maxPacketSize.coerceIn(64, 512)
         readerThread = Thread({
-            val buf = ByteArray(512)
+            val buf = ByteArray(readBufSize)
             while (running.get()) {
                 val n = conn.bulkTransfer(foundIn, buf, buf.size, 120)
                 if (n > 0) {
@@ -127,23 +152,29 @@ class UsbSerialTransport(
         }, "H9-UsbReader").apply { start() }
 
         onState(true, "USB-C ${device.productName ?: "TD-H9"} (115200)")
-        sendRaw(KissCodec.cmdPing())
+        writer.execute {
+            runCatching { Thread.sleep(60) }
+            if (isConnected()) sendRawNow(KissCodec.cmdPing())
+        }
         return true
     }
 
     fun sendRaw(bytes: ByteArray) {
         if (!isConnected()) return
-        writer.execute {
-            val conn = connection ?: return@execute
-            val out = epOut ?: return@execute
-            var off = 0
-            while (off < bytes.size && running.get()) {
-                val len = (bytes.size - off).coerceAtMost(64)
-                val chunk = bytes.copyOfRange(off, off + len)
-                val written = conn.bulkTransfer(out, chunk, len, 400)
-                if (written <= 0) break
-                off += written
-            }
+        writer.execute { sendRawNow(bytes) }
+    }
+
+    private fun sendRawNow(bytes: ByteArray) {
+        val conn = connection ?: return
+        val out = epOut ?: return
+        val step = out.maxPacketSize.coerceIn(16, 64)
+        var off = 0
+        while (off < bytes.size && running.get()) {
+            val len = (bytes.size - off).coerceAtMost(step)
+            val chunk = bytes.copyOfRange(off, off + len)
+            val written = conn.bulkTransfer(out, chunk, len, 400)
+            if (written <= 0) break
+            off += written
         }
     }
 

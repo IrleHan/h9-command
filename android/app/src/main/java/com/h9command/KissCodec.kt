@@ -387,6 +387,11 @@ object KissCodec {
         return ":$padded:$text$suffix"
     }
 
+    fun formatAprsStatus(text: String): String {
+        val clean = text.trim().replace("\r", " ").replace("\n", " ").take(62)
+        return ">$clean"
+    }
+
     fun decodeAprs(raw: ByteArray): AprsPacket? {
         if (raw.size < 16) return null
         var off = 0
