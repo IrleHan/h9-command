@@ -36,7 +36,7 @@ html, body {
   background: var(--card); color: var(--text); font-weight: 700; font-size: 11px;
 }
 .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.pill.conn-usb .dot, .pill.conn-ble .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.pill.conn-ble .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
 .pill.conn-demo .dot { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
 .pill.conn-offline .dot { background: var(--red); }
 
@@ -215,6 +215,7 @@ input, select {
   background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
   padding: 7px 9px; display: flex; justify-content: space-between; align-items: center; gap: 8px;
 }
+.list-row.selected { border-color: var(--cyan); background: #0d2236; }
 .list-row-main { min-width: 0; flex: 1; }
 .list-row-title { font-weight: 700; display: flex; gap: 6px; align-items: center; }
 .list-row-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

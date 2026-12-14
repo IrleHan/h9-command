@@ -27,6 +27,23 @@ class TileCacheServer(context: Context) {
     var port: Int = 0
         private set
 
+    companion object {
+        internal fun normalizeSource(src: String): String = when (src) {
+            "topo" -> "topo"
+            "sat" -> "sat"
+            else -> "osm"
+        }
+
+        internal fun latLonToTile(lat: Double, lon: Double, z: Int): Pair<Int, Int> {
+            val n = 1 shl z
+            val cLat = lat.coerceIn(-85.0, 85.0)
+            val x = (((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+            val r = Math.toRadians(cLat)
+            val y = ((1.0 - ln(tan(r) + 1.0 / cos(r)) / PI) / 2.0 * n).toInt().coerceIn(0, n - 1)
+            return x to y
+        }
+    }
+
     data class CacheStats(val files: Int, val bytes: Long)
 
     fun start() {
@@ -100,7 +117,7 @@ class TileCacheServer(context: Context) {
         prefetchCancelled.set(false)
         Thread({
             try {
-                val cacheSrc = if (layer == "dark") "osm" else layer
+                val cacheSrc = normalizeSource(layer)
                 val ext = if (cacheSrc == "sat") "jpg" else "png"
                 val srcDir = File(cacheRoot, cacheSrc).apply { mkdirs() }
                 val coords = ArrayList<Triple<Int, Int, Int>>()
@@ -132,7 +149,11 @@ class TileCacheServer(context: Context) {
                         }
                         val bytes = fetchUpstream(url)
                         if (bytes != null && bytes.size > 64) {
-                            runCatching { f.writeBytes(bytes) }
+                            val tmp = File(srcDir, "${z}_${x}_${y}.tmp")
+                            runCatching {
+                                tmp.writeBytes(bytes)
+                                tmp.renameTo(f)
+                            }
                             downloaded++
                         }
                     }
@@ -146,15 +167,6 @@ class TileCacheServer(context: Context) {
                 prefetching.set(false)
             }
         }, "H9-TilePrefetch").start()
-    }
-
-    private fun latLonToTile(lat: Double, lon: Double, z: Int): Pair<Int, Int> {
-        val n = 1 shl z
-        val cLat = lat.coerceIn(-85.0, 85.0)
-        val x = (((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
-        val r = Math.toRadians(cLat)
-        val y = ((1.0 - ln(tan(r) + 1.0 / cos(r)) / PI) / 2.0 * n).toInt().coerceIn(0, n - 1)
-        return x to y
     }
 
     private fun handleClient(socket: Socket) {
@@ -188,7 +200,7 @@ class TileCacheServer(context: Context) {
                 return
             }
 
-            val cacheSrc = if (src == "dark") "osm" else src
+            val cacheSrc = normalizeSource(src)
             val ext = if (cacheSrc == "sat") "jpg" else "png"
             val mime = if (cacheSrc == "sat") "image/jpeg" else "image/png"
             val srcDir = File(cacheRoot, cacheSrc).apply { mkdirs() }

@@ -12,12 +12,17 @@ void scope_write_reg(unsigned reg, unsigned value);
 void scope_retune(void);
 void scope_filter(unsigned frequency);
 void scope_internal_spk(unsigned enabled);
+void scope_speaker(unsigned on);
+void scope_wake(void);
+#define scope_refresh() ((void (*)(unsigned))0x01E58E3Eu)(0u)
 
-#define SCOPE_TICK     (*(const volatile uint32_t *)0x1D8B0u)
-#define SCOPE_MOD      (*(volatile uint8_t *)(0x11AD0u + 37u))
-#define SCOPE_FREQ     (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
-#define SCOPE_BAND     (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
-#define SCOPE_BT_SPK   (*(const volatile uint8_t *)(0xC0F0u + 204u))
+#define SCOPE_TICK      (*(const volatile uint32_t *)0x1D8B0u)
+#define SCOPE_MOD       (*(volatile uint8_t *)(0x11AD0u + 37u))
+#define SCOPE_FREQ      (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
+#define SCOPE_BAND      (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
+#define SCOPE_RF_ASLEEP (*(const volatile uint8_t *)0x11B01u)
+#define SCOPE_SPK_STATE (*(const volatile uint8_t *)0x11B4Du)
+#define SCOPE_BT_SPK    (*(const volatile uint8_t *)(0xC0F0u + 204u))
 #define CAL_TRIM_UHF   (*(const volatile int16_t *)0x12136u)
 #define CAL_TRIM_VHF   (*(const volatile int16_t *)0x12138u)
 #define SCOPE_GPIO_OUT (*(volatile uint32_t *)0x1E5000u)
@@ -62,6 +67,7 @@ struct saved_radio {
     uint8_t mod;
     uint8_t band;
     uint8_t bt_spk;
+    uint8_t spk;
 };
 
 struct scope_state {
@@ -122,6 +128,7 @@ static void tune_stock(uint32_t freq, unsigned am_mode)
 {
     if (freq < MIN_RX) freq = MIN_RX;
     if (freq > MAX_RX) freq = MAX_RX;
+    if (SCOPE_RF_ASLEEP) scope_wake();
     SCOPE_MOD = (uint8_t)(am_mode ? 1u : 0u);
     SCOPE_FREQ = freq;
     SCOPE_BAND = (uint8_t)(freq > 29999999u);
@@ -180,10 +187,12 @@ static void set_audio(unsigned on, uint16_t rx_reg30, unsigned am_mode)
         scope_write_reg(0x30u, (unsigned)(rx_reg30 | 0x0200u));
         SCOPE_GPIO_DIR &= ~8u;
         SCOPE_GPIO_OUT |= 8u;
+        scope_speaker(1u);
         scope_internal_spk(1u);
     } else {
         scope_write_reg(0x30u, rx_reg30);
         SCOPE_GPIO_OUT &= ~8u;
+        scope_speaker(0u);
         scope_internal_spk(0u);
     }
 }
@@ -194,6 +203,7 @@ static void capture_radio(struct saved_radio *s)
     s->mod = SCOPE_MOD;
     s->band = SCOPE_BAND;
     s->bt_spk = SCOPE_BT_SPK;
+    s->spk = SCOPE_SPK_STATE & 1u;
     s->gpio_out = SCOPE_GPIO_OUT & 8u;
     s->gpio_dir = SCOPE_GPIO_DIR & 8u;
     for (unsigned i = 0; i < sizeof preserved_regs; ++i)
@@ -207,11 +217,13 @@ static void restore_radio(const struct saved_radio *s)
     SCOPE_MOD = s->mod;
     SCOPE_FREQ = s->frequency;
     SCOPE_BAND = s->band;
+    scope_refresh();
     scope_retune();
     scope_filter(s->frequency);
     for (unsigned i = 0; i < sizeof preserved_regs; ++i)
         scope_write_reg(preserved_regs[i], s->regs[i]);
     scope_internal_spk(s->bt_spk);
+    scope_speaker(s->spk);
     SCOPE_GPIO_OUT = (SCOPE_GPIO_OUT & ~8u) | s->gpio_out;
     SCOPE_GPIO_DIR = (SCOPE_GPIO_DIR & ~8u) | s->gpio_dir;
 }

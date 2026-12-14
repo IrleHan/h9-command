@@ -144,4 +144,151 @@ class KissCodecTest {
         assertEquals("STS", sts.kind)
         assertEquals("Mobile on 144.800", sts.text)
     }
+
+    @Test
+    fun boundaryFrequenciesAndMalformedKissFramesAreHandledSafely() {
+        // Exact TX band boundaries
+        assertTrue(KissCodec.isTxBandAllowed(14_400_000L))
+        assertTrue(KissCodec.isTxBandAllowed(14_800_000L))
+        assertFalse(KissCodec.isTxBandAllowed(14_399_999L))
+        assertFalse(KissCodec.isTxBandAllowed(14_800_001L))
+        assertTrue(KissCodec.isTxBandAllowed(43_000_000L))
+        assertTrue(KissCodec.isTxBandAllowed(44_000_000L))
+        assertFalse(KissCodec.isTxBandAllowed(42_999_999L))
+        assertFalse(KissCodec.isTxBandAllowed(44_000_001L))
+
+        // clampRx clamps 18-600 MHz
+        assertEquals(KissCodec.MIN_RX_10HZ, KissCodec.clampRx(500_000L))
+        assertEquals(KissCodec.MAX_RX_10HZ, KissCodec.clampRx(90_000_000L))
+        assertEquals(14_550_000L, KissCodec.clampRx(14_550_000L))
+
+        // Invalid escape sequence aborts dirty frame and cleanly recovers on next FEND
+        val frames = mutableListOf<Pair<Int, ByteArray>>()
+        val framer = KissCodec.KissStreamFramer { cmd, payload -> frames += cmd to payload }
+        framer.feed(byteArrayOf(0xC0.toByte(), 0x06, 0xDB.toByte(), 0x99.toByte(), 0xC0.toByte()))
+        assertEquals(0, frames.size)
+        val valid = KissCodec.cmdPing()
+        framer.feed(valid)
+        assertEquals(1, frames.size)
+        assertEquals(KissCodec.CMD_SET_HARDWARE, frames[0].first)
+    }
+
+    @Test
+    fun compressedAprsAndAckRejMessageParsing() {
+        val ack = KissCodec.decodeTnc2("TB2ABC-9>APH901,WIDE1-1::TA2TST-7 :ack42")!!
+        assertEquals("MSG", ack.kind)
+        assertEquals("42", ack.ackForId)
+
+        val rej = KissCodec.decodeTnc2("TB2ABC-9>APH901,WIDE1-1::TA2TST-7 :rej19")!!
+        assertEquals("MSG", rej.kind)
+        assertEquals("19", rej.rejForId)
+
+        // GGA fix parsing
+        val gga = KissCodec.parseNmea("\$GNGGA,093000.00,3955.2480,N,03251.2460,E,1,09,1.0,850.0,M,,,,*00")!!
+        assertTrue(gga.valid)
+        assertEquals(9, gga.sats)
+        assertEquals(39.9208, gga.lat, 0.001)
+        assertEquals(32.8541, gga.lon, 0.001)
+    }
+
+    @Test
+    fun audioOpcodesAndEventsRoundTripAndSanitizePinMask() {
+        // Hardware-verified TD-H9 silent-radio RX uses PC6 + PA0=0 (mask 0); PA1 is output and PB7..PB10 are flash
+        assertEquals(0, KissCodec.sanitizeAdcMask(0))
+        assertEquals(0, KissCodec.sanitizeAdcMask(0x08))
+        assertEquals(0, KissCodec.sanitizeAdcMask(0x10))
+        assertEquals(0, KissCodec.sanitizeAdcMask(0xC0))
+
+        val parsed = mutableListOf<Pair<Int, ByteArray>>()
+        val framer = KissCodec.KissStreamFramer { c, p -> parsed += c to p }
+        framer.feed(KissCodec.cmdAudioCfg(true, 35, 0x40, 14, 26, 160))
+        assertEquals(1, parsed.size)
+        val cfgPayload = parsed[0].second
+        assertEquals(KissCodec.CMD_AUDIO_CFG, cfgPayload[2].toInt() and 0xFF)
+        assertEquals(1, cfgPayload[3].toInt() and 0xFF)
+        assertEquals(35, cfgPayload[4].toInt() and 0xFF)
+        assertEquals(0x00, cfgPayload[5].toInt() and 0xFF) // sanitized to PC6 + PA0=0
+        assertEquals(14, cfgPayload[6].toInt() and 0xFF)
+        assertEquals(26, cfgPayload[7].toInt() and 0xFF)
+        assertEquals(160, cfgPayload[8].toInt() and 0xFF)
+
+        val pcm = ShortArray(ImaAdpcm.FRAME_SAMPLES) { (it * 50).toShort() }
+        val (adpcmFrame, _) = ImaAdpcm.encodeFrame(pcm, seq = 7, startStepIndex = 3)
+        parsed.clear()
+        framer.feed(KissCodec.cmdAudioTx(adpcmFrame))
+        assertEquals(1, parsed.size)
+        assertEquals(KissCodec.CMD_AUDIO_TX, parsed[0].second[2].toInt() and 0xFF)
+        assertEquals(3 + ImaAdpcm.FRAME_BYTES, parsed[0].second.size)
+
+        // RSP_AUDIO_RX decode
+        val rxWire = ByteArray(3 + adpcmFrame.size)
+        rxWire[0] = 'H'.code.toByte()
+        rxWire[1] = 'L'.code.toByte()
+        rxWire[2] = KissCodec.RSP_AUDIO_RX.toByte()
+        System.arraycopy(adpcmFrame, 0, rxWire, 3, adpcmFrame.size)
+        val rxEv = KissCodec.parseFrame(KissCodec.CMD_SET_HARDWARE, rxWire) as KissCodec.H9Event.AudioRxEvent
+        assertEquals(7, rxEv.seq)
+        assertEquals(3, rxEv.stepIndex)
+        assertEquals(ImaAdpcm.FRAME_BYTES, rxEv.rawFrame.size)
+
+        // RSP_AUDIO_STAT decode
+        val statWire = byteArrayOf('H'.code.toByte(), 'L'.code.toByte(), KissCodec.RSP_AUDIO_STAT.toByte(), 0x0B, 0x00, 0x00, 42, 0x34, 0x12)
+        val statEv = KissCodec.parseFrame(KissCodec.CMD_SET_HARDWARE, statWire) as KissCodec.H9Event.AudioStatEvent
+        assertTrue(statEv.enabled)
+        assertTrue(statEv.adcActive)
+        assertFalse(statEv.txDacActive)
+        assertTrue(statEv.squelchOpen)
+        assertEquals(0, statEv.adcErr)
+        assertEquals(0, statEv.adcMask)
+        assertEquals(42, statEv.peakPct)
+        assertEquals(0x1234, statEv.bkMicLevel)
+    }
+
+    @Test
+    fun rfCfgAndRadioChannelDecodeRoundTrip() {
+        assertEquals(0x0885, KissCodec.ctcssTenthsToBcd(885))
+        assertEquals(0x1000, KissCodec.ctcssTenthsToBcd(1000))
+        assertEquals("OFF", KissCodec.formatBcdTone(0xFFFF))
+        assertEquals("88.5 Hz", KissCodec.formatBcdTone(0x0885))
+        assertEquals("D023N", KissCodec.formatBcdTone(0x8023))
+        assertEquals("D754I", KissCodec.formatBcdTone(0xC754))
+
+        val parsed = mutableListOf<Pair<Int, ByteArray>>()
+        val framer = KissCodec.KissStreamFramer { c, p -> parsed += c to p }
+        framer.feed(KissCodec.cmdRfCfg(14_502_500L, 0x0885, 0x8023, true, 2))
+        framer.feed(KissCodec.cmdChRead(1, 8))
+        assertEquals(2, parsed.size)
+        val rfP = parsed[0].second
+        assertEquals(KissCodec.CMD_RF_CFG, rfP[2].toInt() and 0xFF)
+        assertEquals(13, rfP.size)
+        val chReqP = parsed[1].second
+        assertEquals(KissCodec.CMD_CH_READ, chReqP[2].toInt() and 0xFF)
+        assertEquals(1, chReqP[3].toInt() and 0xFF)
+        assertEquals(8, chReqP[4].toInt() and 0xFF)
+
+        // Build exact 25-byte RSP_CH_DATA record matching phone_link.c
+        val chWire = ByteArray(3 + 25)
+        chWire[0] = 'H'.code.toByte()
+        chWire[1] = 'L'.code.toByte()
+        chWire[2] = KissCodec.RSP_CH_DATA.toByte()
+        chWire[3] = 7 // CH 7
+        System.arraycopy(KissCodec.encodeBcdFreq10(14_562_500L), 0, chWire, 4, 4)
+        System.arraycopy(KissCodec.encodeBcdFreq10(14_502_500L), 0, chWire, 8, 4)
+        chWire[12] = 0x85.toByte(); chWire[13] = 0x08 // RX 88.5 Hz
+        chWire[14] = 0x23; chWire[15] = 0x80.toByte() // TX D023N
+        chWire[18] = ((1 shl 3) or (2 shl 4)).toByte() // raw[14]: narrow=1, power=2 (HIGH)
+        chWire[19] = 0 // raw[15]: FM
+        val nm = "ANK R1  ".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(nm, 0, chWire, 20, 8)
+        val ev = KissCodec.parseFrame(KissCodec.CMD_SET_HARDWARE, chWire) as KissCodec.H9Event.ChannelDataEvent
+        assertEquals(7, ev.channel.number)
+        assertEquals("ANK R1", ev.channel.name)
+        assertEquals(14_562_500L, ev.channel.rxFreq10)
+        assertEquals(14_502_500L, ev.channel.txFreq10)
+        assertEquals("88.5 Hz", ev.channel.rxToneLabel)
+        assertEquals("D023N", ev.channel.txToneLabel)
+        assertFalse(ev.channel.am)
+        assertTrue(ev.channel.narrow)
+        assertEquals(2, ev.channel.power)
+    }
 }

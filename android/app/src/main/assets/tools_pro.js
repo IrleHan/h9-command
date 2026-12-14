@@ -24,6 +24,8 @@
   // SSTV state
   let sstvTxSrc = null;
   let sstvTxCtx = null;
+  let sstvWavUrl = "";
+  let sstvDecodeToken = 0;
   const sstvRx = { running: false, xShiftPx: 0, mode: "auto", engine: null };
 
   // DTMF Goertzel state
@@ -39,12 +41,16 @@
   let dtmfLog = [];
   let dtmfLastKey = "";
   let dtmfLastAt = 0;
+  let dtmfToneCtx = null;
+  let dtmfSeqTimers = [];
 
   // Band Watch + Antenna Bench + RFI state
   const bwState = { running: false, startMhz: 144.0, endMhz: 146.0, am: false, thresh: 12, passes: 0, floor: [], log: {} };
   const antState = { step: "IDLE", freqMhz: 145.6, samplesA: [], samplesB: [], tickEndMs: 0, avgA: null, avgB: null };
   let rfiScanRunning = false;
   let rfiBins = [];
+  let rfiAcc = [];
+  let rfiMeta = null;
 
   // AR Sky-View state
   let arStream = null;
@@ -54,11 +60,24 @@
   // Away-bot cooldown tracker
   const awayCooldown = {};
 
+  function stopSstvTx() {
+    if (sstvTxSrc) { try { sstvTxSrc.stop(); } catch (_) {} sstvTxSrc = null; }
+    if (sstvTxCtx) { sstvTxCtx.close().catch(() => {}); sstvTxCtx = null; }
+  }
+
+  function stopDtmfSeq() {
+    dtmfSeqTimers.forEach((id) => clearTimeout(id));
+    dtmfSeqTimers = [];
+  }
+
   function stopMicLoops() {
     if (micRaf) { cancelAnimationFrame(micRaf); micRaf = 0; }
     sstvRx.running = false;
     sstvRx.engine = null;
     dtmfRxRunning = false;
+    if (mediaRec && mediaRec.state === "recording") {
+      try { mediaRec.stop(); } catch (_) {}
+    }
     if (sstvProc) { try { sstvProc.disconnect(); sstvProc.onaudioprocess = null; } catch (_) {} sstvProc = null; }
     if (sstvMute) { try { sstvMute.disconnect(); } catch (_) {} sstvMute = null; }
     if (micSrc) { try { micSrc.disconnect(); } catch (_) {} micSrc = null; }
@@ -627,31 +646,42 @@
     App.$("sstv-file").onchange = (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
+      const imgUrl = URL.createObjectURL(f);
       const img = new Image();
       img.onload = () => {
+        URL.revokeObjectURL(imgUrl);
         txCv.getContext("2d").drawImage(img, 0, 0, txCv.width, txCv.height);
         App.toast("Image loaded into SSTV TX canvas");
       };
-      img.src = URL.createObjectURL(f);
+      img.onerror = () => URL.revokeObjectURL(imgUrl);
+      img.src = imgUrl;
     };
     App.$("btn-sstv-stop").onclick = () => {
-      if (sstvTxSrc) { try { sstvTxSrc.stop(); } catch (_) {} sstvTxSrc = null; }
-      if (sstvTxCtx) { sstvTxCtx.close().catch(() => {}); sstvTxCtx = null; }
-      App.$("sstv-tx-status").textContent = "Stopped";
+      stopSstvTx();
+      if (App.$("sstv-tx-status")) App.$("sstv-tx-status").textContent = "Stopped";
     };
     App.$("btn-sstv-tx").onclick = () => {
       App.$("btn-sstv-stop").click();
       const mode = App.$("sstv-mode").value;
       App.$("sstv-tx-status").textContent = "Synthesizing FM SSTV audio...";
       setTimeout(() => {
+        if (Tools.getActiveTool() !== "sstv") return;
         const { sr, pcm } = buildSstvPcm(txCv, mode);
         const blob = pcmToWavBlob(sr, pcm);
         const dl = App.$("sstv-wav-dl");
-        dl.href = URL.createObjectURL(blob);
-        dl.classList.remove("hidden");
+        if (dl) {
+          if (sstvWavUrl) URL.revokeObjectURL(sstvWavUrl);
+          sstvWavUrl = URL.createObjectURL(blob);
+          dl.href = sstvWavUrl;
+          dl.classList.remove("hidden");
+        }
 
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        sstvTxCtx = new AudioCtx({ sampleRate: sr });
+        try {
+          sstvTxCtx = new AudioCtx({ sampleRate: sr });
+        } catch (_) {
+          sstvTxCtx = new AudioCtx();
+        }
         const buf = sstvTxCtx.createBuffer(1, pcm.length, sr);
         buf.copyToChannel(pcm, 0);
         sstvTxSrc = sstvTxCtx.createBufferSource();
@@ -661,7 +691,9 @@
           if (App.$("sstv-tx-status")) App.$("sstv-tx-status").textContent = "TX Audio finished";
         };
         sstvTxSrc.start();
-        App.$("sstv-tx-status").textContent = `Playing ${mode.toUpperCase()} (${(pcm.length / sr).toFixed(1)}s) — hold radio PTT near speaker`;
+        if (App.$("sstv-tx-status")) {
+          App.$("sstv-tx-status").textContent = `Playing ${mode.toUpperCase()} (${(pcm.length / sr).toFixed(1)}s) — hold radio PTT near speaker`;
+        }
       }, 20);
     };
 
@@ -669,6 +701,35 @@
     const updateRxLabel = (hz, st) => {
       if (App.$("sstv-rx-hz")) App.$("sstv-rx-hz").textContent = `${st} · ${Math.round(hz)} Hz`;
     };
+    const decodePcmAsync = (pcm, sr, decMode, doneStatus, doneToast) => {
+      const token = ++sstvDecodeToken;
+      const dec = createSstvDecoder(sr, rxCv, updateRxLabel);
+      dec.setManualMode(decMode);
+      dec.resetLineZero();
+      const chunk = 8192;
+      const batchSize = chunk * 3;
+      let off = 0;
+      const pump = () => {
+        if (token !== sstvDecodeToken || Tools.getActiveTool() !== "sstv") return;
+        const endBatch = Math.min(pcm.length, off + batchSize);
+        while (off < endBatch) {
+          const end = Math.min(pcm.length, off + chunk);
+          dec.feed(pcm.subarray(off, end));
+          off = end;
+        }
+        if (off < pcm.length) {
+          if (App.$("sstv-rx-hz")) {
+            App.$("sstv-rx-hz").textContent = `Decoding ${Math.round((off / pcm.length) * 100)}%...`;
+          }
+          setTimeout(pump, 0);
+        } else {
+          if (App.$("sstv-rx-hz")) App.$("sstv-rx-hz").textContent = doneStatus;
+          App.toast(doneToast);
+        }
+      };
+      setTimeout(pump, 0);
+    };
+
     App.$("sstv-rx-mode").onchange = () => {
       sstvRx.mode = App.$("sstv-rx-mode").value;
       if (sstvRx.engine) sstvRx.engine.setManualMode(sstvRx.mode);
@@ -688,16 +749,8 @@
       const mode = App.$("sstv-mode").value;
       sstvRx.xShiftPx = 0;
       const { sr, pcm } = buildSstvPcm(txCv, mode);
-      const dec = createSstvDecoder(sr, rxCv, updateRxLabel);
-      dec.setManualMode("auto");
       App.$("sstv-rx-mode").value = "auto";
-      dec.resetLineZero();
-      const chunk = 4096;
-      for (let off = 0; off < pcm.length; off += chunk) {
-        dec.feed(pcm.subarray(off, Math.min(pcm.length, off + chunk)));
-      }
-      if (App.$("sstv-rx-hz")) App.$("sstv-rx-hz").textContent = `Loopback ${mode.toUpperCase()} OK`;
-      App.toast(`Loopback decoded ${mode.toUpperCase()}`);
+      decodePcmAsync(pcm, sr, "auto", `Loopback ${mode.toUpperCase()} OK`, `Loopback decoded ${mode.toUpperCase()}`);
     };
 
     App.$("sstv-rx-wav").onchange = async (e) => {
@@ -708,17 +761,11 @@
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const tmpCtx = new AudioCtx();
         const audioBuf = await tmpCtx.decodeAudioData(ab);
-        const pcm = audioBuf.getChannelData(0);
-        const dec = createSstvDecoder(audioBuf.sampleRate, rxCv, updateRxLabel);
-        dec.setManualMode(App.$("sstv-rx-mode").value);
-        dec.resetLineZero();
-        const chunk = 8192;
-        for (let off = 0; off < pcm.length; off += chunk) {
-          dec.feed(pcm.subarray(off, Math.min(pcm.length, off + chunk)));
-        }
+        const pcm = audioBuf.getChannelData(0).slice();
+        const sr = audioBuf.sampleRate;
         await tmpCtx.close().catch(() => {});
-        if (App.$("sstv-rx-hz")) App.$("sstv-rx-hz").textContent = `WAV decoded (${(pcm.length / audioBuf.sampleRate).toFixed(1)}s)`;
-        App.toast("SSTV audio file decoded");
+        if (Tools.getActiveTool() !== "sstv") return;
+        decodePcmAsync(pcm, sr, App.$("sstv-rx-mode").value, `WAV decoded (${(pcm.length / sr).toFixed(1)}s)`, "SSTV audio file decoded");
       } catch (err) {
         App.toast("Failed to decode audio file");
       }
@@ -734,6 +781,7 @@
         return;
       }
       if (!(await ensureMic())) return;
+      if (Tools.getActiveTool() !== "sstv") { stopMicLoops(); return; }
       sstvRx.running = true;
       sstvRx.xShiftPx = 0;
       const dec = createSstvDecoder(micCtx.sampleRate, rxCv, updateRxLabel);
@@ -800,7 +848,8 @@
       `).join("") : `<div class="muted small">No audio memos recorded yet</div>`;
       box.querySelectorAll("[data-rec-del]").forEach((b) =>
         b.addEventListener("click", () => {
-          voiceMemos.splice(Number(b.dataset.recDel), 1);
+          const [removed] = voiceMemos.splice(Number(b.dataset.recDel), 1);
+          if (removed && removed.url) URL.revokeObjectURL(removed.url);
           drawMemos();
         })
       );
@@ -816,6 +865,7 @@
         return;
       }
       if (!(await ensureMic())) return;
+      if (Tools.getActiveTool() !== "audiowf") { stopMicLoops(); return; }
       wfRunning = true;
       App.$("btn-awf-toggle").textContent = "STOP MIC";
       App.$("btn-awf-toggle").classList.add("danger");
@@ -882,6 +932,7 @@
         return;
       }
       if (!(await ensureMic())) return;
+      if (Tools.getActiveTool() !== "audiowf") { stopMicLoops(); return; }
       recChunks = [];
       recStartMs = Date.now();
       try {
@@ -909,17 +960,22 @@
   function playDualTone(f1, f2, ms) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!dtmfToneCtx || dtmfToneCtx.state === "closed") dtmfToneCtx = new AudioCtx();
+    if (dtmfToneCtx.state === "suspended") dtmfToneCtx.resume().catch(() => {});
+    const ctx = dtmfToneCtx;
+    const nowT = ctx.currentTime;
+    const durS = Math.max(0.04, ms / 1000);
     const g = ctx.createGain();
-    g.gain.value = 0.28;
+    g.gain.setValueAtTime(0.28, nowT);
+    g.gain.setValueAtTime(0.28, nowT + durS - 0.008);
+    g.gain.linearRampToValueAtTime(0.0001, nowT + durS);
     g.connect(ctx.destination);
     const o1 = ctx.createOscillator();
-    o1.frequency.value = f1; o1.connect(g); o1.start();
-    let o2 = null;
-    if (f2 > 0) { o2 = ctx.createOscillator(); o2.frequency.value = f2; o2.connect(g); o2.start(); }
-    setTimeout(() => {
-      try { o1.stop(); o2 && o2.stop(); ctx.close(); } catch (_) {}
-    }, ms);
+    o1.frequency.value = f1; o1.connect(g); o1.start(nowT); o1.stop(nowT + durS + 0.01);
+    if (f2 > 0) {
+      const o2 = ctx.createOscillator();
+      o2.frequency.value = f2; o2.connect(g); o2.start(nowT); o2.stop(nowT + durS + 0.01);
+    }
   }
 
   function dtmfFreqPair(ch) {
@@ -981,10 +1037,15 @@
       })
     );
     App.$("btn-dtmf-seq").onclick = () => {
+      stopDtmfSeq();
       const seq = (App.$("dtmf-seq").value || "").split("");
-      seq.forEach((ch, idx) => {
+      let step = 0;
+      seq.forEach((ch) => {
         const pair = dtmfFreqPair(ch);
-        if (pair) setTimeout(() => playDualTone(pair[0], pair[1], 140), idx * 210);
+        if (pair) {
+          dtmfSeqTimers.push(setTimeout(() => playDualTone(pair[0], pair[1], 140), step * 210));
+          step++;
+        }
       });
     };
     App.$("btn-dtmf-clr").onclick = () => { dtmfLog = []; App.$("dtmf-rx-out").textContent = "--"; };
@@ -996,6 +1057,7 @@
         return;
       }
       if (!(await ensureMic())) return;
+      if (Tools.getActiveTool() !== "dtmf") { stopMicLoops(); return; }
       dtmfRxRunning = true;
       App.$("btn-dtmf-rx").textContent = "STOP RX";
       App.$("btn-dtmf-rx").classList.add("danger");
@@ -1008,9 +1070,13 @@
         if (energy > 0.015) {
           const rM = DTMF_ROWS.map((f) => goertzelMag(timeBuf, micCtx.sampleRate, f));
           const cM = DTMF_COLS.map((f) => goertzelMag(timeBuf, micCtx.sampleRate, f));
-          const maxR = Math.max(...rM), maxC = Math.max(...cM);
+          const rSorted = [...rM].sort((a, b) => b - a);
+          const cSorted = [...cM].sort((a, b) => b - a);
+          const maxR = rSorted[0], secR = rSorted[1] || 0;
+          const maxC = cSorted[0], secC = cSorted[1] || 0;
           const ri = rM.indexOf(maxR), ci = cM.indexOf(maxC);
-          if (maxR > 12 && maxC > 12) {
+          const twistOk = maxR > maxC * 0.2 && maxR < maxC * 5.0;
+          if (maxR > 12 && maxC > 12 && maxR > secR * 2.5 && maxC > secC * 2.5 && twistOk) {
             const key = DTMF_KEYS[ri][ci];
             const now = performance.now();
             if (key !== dtmfLastKey || now - dtmfLastAt > 260) {
@@ -1028,6 +1094,59 @@
   }
 
   /* ================== 4. BAND WATCH + ANTENNA A/B BENCHMARK + RFI ================== */
+  function bindBandWatchListClicks() {
+    const listEl = App.$("bw-list");
+    if (!listEl) return;
+    listEl.querySelectorAll("[data-bw-tune]").forEach((b) =>
+      b.addEventListener("click", () => {
+        bwState.running = false;
+        const f10 = Number(b.dataset.bwTune);
+        Native && Native.tune(f10, bwState.am, true);
+        App.switchTab("radio");
+      })
+    );
+  }
+
+  function updateBandWatchUi() {
+    const stEl = App.$("bw-status");
+    const listEl = App.$("bw-list");
+    const entries = Object.values(bwState.log).sort((a, b) => b.hits - a.hits || b.peakDb - a.peakDb);
+    if (stEl) stEl.textContent = bwState.running ? `Watching... Pass #${bwState.passes}` : "Idle";
+    if (listEl) {
+      listEl.innerHTML = entries.length ? entries.map((e) => `
+        <div class="list-row">
+          <div class="list-row-main">
+            <div class="list-row-title mono">${App.fmtFreq(e.freq10)} <span class="badge">${e.hits}x</span></div>
+            <div class="list-row-sub">Peak ${e.peakDb - 160} dBm &middot; First ${e.firstTs} &middot; Last ${e.lastTs}</div>
+          </div>
+          <button class="mini-btn primary" data-bw-tune="${e.freq10}" type="button">TUNE</button>
+        </div>
+      `).join("") : `<div class="muted small">No triggered signals logged yet</div>`;
+      bindBandWatchListClicks();
+    }
+  }
+
+  function updateAntUi() {
+    const abEl = App.$("ant-ab-readout");
+    const resEl = App.$("ant-res");
+    if (abEl) {
+      abEl.textContent = `A: ${antState.avgA != null ? (antState.avgA - 160).toFixed(1) + "dBm" : "--"} | B: ${antState.avgB != null ? (antState.avgB - 160).toFixed(1) + "dBm" : "--"}`;
+    }
+    if (resEl && antState.step === "IDLE") {
+      resEl.textContent = (antState.avgA != null && antState.avgB != null)
+        ? `Delta (B - A): ${(antState.avgB - antState.avgA) >= 0 ? "+" : ""}${(antState.avgB - antState.avgA).toFixed(1)} dB (${antState.avgB >= antState.avgA ? "Antenna B Wins" : "Antenna A Wins"})`
+        : "Sample steady signal on A then B for 5 seconds";
+    }
+  }
+
+  function updateRfiUi() {
+    const rfiEl = App.$("rfi-out");
+    if (!rfiEl) return;
+    rfiEl.innerHTML = rfiBins.length
+      ? rfiBins.map((r) => `<div class="list-row"><span class="mono small">${App.escHtml(r.label)}</span><span class="badge">${r.avgDb} dBm</span></div>`).join("")
+      : `<div class="muted small">Ranks sub-bands from cleanest to noisiest RFI</div>`;
+  }
+
   function renderBandWatchTool() {
     const entries = Object.values(bwState.log).sort((a, b) => b.hits - a.hits || b.peakDb - a.peakDb);
     const diffStr = (antState.avgA != null && antState.avgB != null)
@@ -1067,7 +1186,7 @@
         <div class="card-head"><span>Antenna A / B Gain Benchmark (5s avg)</span></div>
         <div class="form-grid">
           <label>Ref Freq (MHz)<input id="ant-freq" type="number" step="0.005" value="${antState.freqMhz}" /></label>
-          <div class="mono small" style="align-self:end; color:var(--cyan);">A: ${antState.avgA != null ? (antState.avgA - 160).toFixed(1) + "dBm" : "--"} | B: ${antState.avgB != null ? (antState.avgB - 160).toFixed(1) + "dBm" : "--"}</div>
+          <div id="ant-ab-readout" class="mono small" style="align-self:end; color:var(--cyan);">A: ${antState.avgA != null ? (antState.avgA - 160).toFixed(1) + "dBm" : "--"} | B: ${antState.avgB != null ? (antState.avgB - 160).toFixed(1) + "dBm" : "--"}</div>
         </div>
         <div class="row-actions">
           <button id="btn-ant-a" class="ctrl-btn primary" style="flex:1;" type="button">SAMPLE ANT A (5s)</button>
@@ -1081,7 +1200,7 @@
           <span>RFI Noise Floor Profiler</span>
           <button id="btn-rfi-run" class="mini-btn accent" type="button">PROFILE BAND</button>
         </div>
-        <div id="rfi-out" class="list-box compact">${rfiBins.length ? rfiBins.map((r) => `<div class="list-row"><span class="mono small">${r.label}</span><span class="badge">${r.avgDb} dBm</span></div>`).join("") : `<div class="muted small">Ranks sub-bands from cleanest to noisiest RFI</div>`}</div>
+        <div id="rfi-out" class="list-box compact">${rfiBins.length ? rfiBins.map((r) => `<div class="list-row"><span class="mono small">${App.escHtml(r.label)}</span><span class="badge">${r.avgDb} dBm</span></div>`).join("") : `<div class="muted small">Ranks sub-bands from cleanest to noisiest RFI</div>`}</div>
       </div>
     `);
 
@@ -1093,14 +1212,20 @@
         return;
       }
       if (App.state.transport === "OFFLINE") { App.toast("Connect radio or start Demo first"); return; }
+      const sMhz = Number(App.$("bw-start").value || 144.0);
+      const eMhz = Number(App.$("bw-end").value || 146.0);
+      const s10 = Math.round(sMhz * 100000);
+      const e10 = Math.round(eMhz * 100000);
+      if (!Number.isFinite(s10) || !Number.isFinite(e10) || s10 < 1800000 || e10 > 60000000 || e10 <= s10) {
+        App.toast("Invalid Band Watch range (18-600 MHz, Start < End)");
+        return;
+      }
       App.stopSpectrumAndScan();
       rfiScanRunning = false;
-      bwState.startMhz = Number(App.$("bw-start").value || 144.0);
-      bwState.endMhz = Number(App.$("bw-end").value || 146.0);
+      bwState.startMhz = sMhz;
+      bwState.endMhz = eMhz;
       bwState.am = App.$("bw-am").value === "1";
-      bwState.thresh = Number(App.$("bw-thr").value || 12);
-      const s10 = Math.round(bwState.startMhz * 100000);
-      const e10 = Math.round(bwState.endMhz * 100000);
+      bwState.thresh = Math.max(4, Math.min(30, Number(App.$("bw-thr").value || 12)));
       const step10 = Math.max(1250, Math.round((e10 - s10) / 119));
       const bins = Math.min(240, Math.max(12, Math.floor((e10 - s10) / step10) + 1));
       bwState.passes = 0;
@@ -1109,21 +1234,19 @@
       Native && Native.specStart(s10, step10, bins, bwState.am);
       renderBandWatchTool();
     };
-    App.$("btn-bw-clr").onclick = () => { bwState.log = {}; renderBandWatchTool(); };
-    App.$("bw-list").querySelectorAll("[data-bw-tune]").forEach((b) =>
-      b.addEventListener("click", () => {
-        bwState.running = false;
-        const f10 = Number(b.dataset.bwTune);
-        Native && Native.tune(f10, bwState.am, true);
-        App.switchTab("radio");
-      })
-    );
+    App.$("btn-bw-clr").onclick = () => { bwState.log = {}; updateBandWatchUi(); };
+    bindBandWatchListClicks();
 
     const startAntBench = (which) => {
       if (App.state.transport === "OFFLINE") { App.toast("Connect radio or start Demo first"); return; }
+      const fMhz = Number(App.$("ant-freq").value || 145.6);
+      const f10 = Math.round(fMhz * 100000);
+      if (!Number.isFinite(f10) || f10 < 1800000 || f10 > 60000000) {
+        App.toast("Invalid ref freq (18-600 MHz)");
+        return;
+      }
       App.stopSpectrumAndScan();
-      antState.freqMhz = Number(App.$("ant-freq").value || 145.6);
-      const f10 = Math.round(antState.freqMhz * 100000);
+      antState.freqMhz = fMhz;
       Native && Native.tune(f10, false, false);
       if (which === "A") antState.samplesA = []; else antState.samplesB = [];
       antState.step = which;
@@ -1139,7 +1262,9 @@
       bwState.running = false;
       rfiScanRunning = true;
       rfiBins = [];
-      App.$("rfi-out").innerHTML = `<div class="muted small">Sweeping 136-174 MHz & 420-450 MHz...</div>`;
+      rfiAcc = [];
+      rfiMeta = null;
+      App.$("rfi-out").innerHTML = `<div class="muted small">Sweeping 140-170 MHz VHF band...</div>`;
       Native && Native.specStart(14000000, 30000, 100, false);
     };
   }
@@ -1298,8 +1423,10 @@
       stopArCamera();
       try {
         arStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        if (Tools.getActiveTool() !== "arsky") { stopArCamera(); return; }
         App.$("ar-video").srcObject = arStream;
       } catch (_) {
+        if (Tools.getActiveTool() !== "arsky") return;
         App.toast("Camera unavailable — using Dark Sky Radar HUD");
       }
       if (!Tools.getSatellites().length && Native && Native.loadSatPasses) {
@@ -1317,14 +1444,20 @@
       App = window.H9App;
       Tools = window.H9Tools;
     },
+    stopMedia() {
+      sstvDecodeToken++;
+      stopSstvTx();
+      stopDtmfSeq();
+      stopMicLoops();
+      stopArCamera();
+    },
     stopRf() {
       bwState.running = false;
       rfiScanRunning = false;
       antState.step = "IDLE";
     },
     openTool(id) {
-      stopMicLoops();
-      stopArCamera();
+      window.H9Pro.stopMedia();
       switch (id) {
         case "sstv": renderSstvTool(); break;
         case "audiowf": renderAudioWfTool(); break;
@@ -1334,15 +1467,19 @@
       }
     },
     onIncomingMsg(d) {
-      if (!App || !App.state.settings.awayBot) return;
+      if (!App || !App.state.settings.awayBot || d.ackForId || d.rejForId) return;
       const src = (d.src || "").toUpperCase().trim();
       const me = (App.state.settings.callsign || "").toUpperCase().trim();
+      const myBase = me.split("-")[0];
+      const addr = (d.addressee || "").toUpperCase().trim();
       if (!src || src === me || src === "N0CALL" || !me || me === "N0CALL") return;
+      if (addr !== me && (!myBase || addr !== myBase)) return;
       const now = Date.now();
       if (awayCooldown[src] && now - awayCooldown[src] < 120000) return;
-      awayCooldown[src] = now;
       const reply = App.state.settings.awayText || "Mobil QRT, mesaj alindi 73";
       const route = App.state.transport !== "OFFLINE" ? "RF" : "NET";
+      if (route === "RF" && !App.isTxSafe(App.state.settings.aprsFreq10)) return;
+      awayCooldown[src] = now;
       const id = String((App.state.msgSeq++ % 99) + 1);
       Native && Native.sendAprsMessage(
         App.state.settings.aprsFreq10, me, App.state.settings.path, src, reply, id, route,
@@ -1364,7 +1501,7 @@
           if (which === "A") antState.avgA = avg; else antState.avgB = avg;
           antState.step = "IDLE";
           App.toast(`Antenna ${which} Avg: ${(avg - 160).toFixed(1)} dBm`);
-          if (Tools.getActiveTool() === "bandwatch") renderBandWatchTool();
+          if (Tools.getActiveTool() === "bandwatch") updateAntUi();
         }
       } else if (ev.type === "spec_chunk") {
         const d = ev.data;
@@ -1388,23 +1525,33 @@
           }
           if (off + bins.length >= d.total) {
             bwState.passes += 1;
-            if (Tools.getActiveTool() === "bandwatch") renderBandWatchTool();
+            if (Tools.getActiveTool() === "bandwatch") updateBandWatchUi();
           }
-        } else if (rfiScanRunning && off + bins.length >= d.total) {
-          rfiScanRunning = false;
-          Native && Native.specStop();
-          const groups = 5;
-          const size = Math.max(1, Math.floor(bins.length / groups));
-          rfiBins = [];
-          for (let g = 0; g < groups; g++) {
-            const slice = bins.slice(g * size, (g + 1) * size);
-            const avg = Math.round(slice.reduce((a, b) => a + b, 0) / Math.max(1, slice.length)) - 160;
-            const fA = App.fmtFreq(d.start10 + g * size * d.step10).slice(0, 7);
-            const fB = App.fmtFreq(d.start10 + Math.min(bins.length - 1, (g + 1) * size) * d.step10).slice(0, 7);
-            rfiBins.push({ label: `${fA}-${fB} MHz`, avgDb: avg });
+        } else if (rfiScanRunning) {
+          for (let i = 0; i < bins.length; i++) {
+            rfiAcc[off + i] = bins[i];
           }
-          rfiBins.sort((a, b) => a.avgDb - b.avgDb);
-          if (Tools.getActiveTool() === "bandwatch") renderBandWatchTool();
+          rfiMeta = { start10: d.start10, step10: d.step10, total: d.total };
+          if (off + bins.length >= d.total) {
+            rfiScanRunning = false;
+            Native && Native.specStop();
+            const full = rfiAcc.slice(0, rfiMeta.total);
+            const groups = 5;
+            const size = Math.max(1, Math.floor(full.length / groups));
+            rfiBins = [];
+            for (let g = 0; g < groups; g++) {
+              const sIdx = g * size;
+              const eIdx = g === groups - 1 ? full.length : Math.min(full.length, (g + 1) * size);
+              const slice = full.slice(sIdx, eIdx);
+              if (!slice.length) continue;
+              const avg = Math.round(slice.reduce((a, b) => a + b, 0) / slice.length) - 160;
+              const fA = App.fmtFreq(rfiMeta.start10 + sIdx * rfiMeta.step10).slice(0, 7);
+              const fB = App.fmtFreq(rfiMeta.start10 + Math.max(sIdx, eIdx - 1) * rfiMeta.step10).slice(0, 7);
+              rfiBins.push({ label: `${fA}-${fB} MHz`, avgDb: avg });
+            }
+            rfiBins.sort((a, b) => a.avgDb - b.avgDb);
+            if (Tools.getActiveTool() === "bandwatch") updateRfiUi();
+          }
         }
       }
     },

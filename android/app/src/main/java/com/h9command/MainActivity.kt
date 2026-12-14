@@ -3,14 +3,10 @@ package com.h9command
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -32,6 +28,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     companion object {
@@ -45,22 +42,32 @@ class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private lateinit var tileServer: TileCacheServer
-    private lateinit var usbTransport: UsbSerialTransport
     private lateinit var bleTransport: BleKissTransport
     private lateinit var simulator: SimulatorEngine
     private lateinit var issTracker: IssTracker
+    private lateinit var voiceAudio: VoiceAudioEngine
     private val aprsIs = AprsIsClient()
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var activeTransport = "OFFLINE" // USB | BLE | DEMO | OFFLINE
-    private var statusText = "Offline"
-    private var webReady = false
+    @Volatile private var activeTransport = "OFFLINE" // BLE | DEMO | OFFLINE
+    @Volatile private var statusText = "Offline"
+    @Volatile private var webReady = false
+    @Volatile private var phoneAudioOn = false
+    @Volatile private var audioSq = 0
+    @Volatile private var audioMask = 0
+    @Volatile private var audioRxGain = 4
+    @Volatile private var audioTxVol = 24
     private var pttHeld = false
     private var lastFreq10 = 14_480_000L
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
+    private var pendingTtsText: String? = null
     private var pendingMediaReq: PermissionRequest? = null
     private var fileUploadCb: ValueCallback<Array<Uri>>? = null
+    private val satBusy = AtomicBoolean(false)
+    private val solarBusy = AtomicBoolean(false)
+    private val chSyncBusy = AtomicBoolean(false)
+    private val chSyncCancelled = AtomicBoolean(false)
 
     private var phoneLat = 0.0
     private var phoneLon = 0.0
@@ -91,46 +98,6 @@ class MainActivity : Activity() {
         override fun onProviderDisabled(provider: String) {}
     }
 
-    private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                UsbSerialTransport.ACTION_USB_PERMISSION -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    val dev = usbDeviceExtra(intent) ?: usbTransport.findH9Device()
-                    if (granted && dev != null) {
-                        connectUsbInternal(dev)
-                    } else {
-                        statusText = "USB permission denied"
-                        emitTransportState()
-                    }
-                }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    (usbDeviceExtra(intent) ?: usbTransport.findH9Device())?.let { dev ->
-                        if (dev.vendorId == UsbSerialTransport.H9_VID && dev.productId == UsbSerialTransport.H9_PID) {
-                            connectUsbInternal(dev)
-                        }
-                    }
-                }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    val dev = usbDeviceExtra(intent)
-                    if (activeTransport == "USB" &&
-                        (dev == null || (dev.vendorId == UsbSerialTransport.H9_VID && dev.productId == UsbSerialTransport.H9_PID))
-                    ) {
-                        usbTransport.disconnect()
-                        activeTransport = "OFFLINE"
-                        statusText = "USB detached"
-                        emitTransportState()
-                    }
-                }
-            }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun usbDeviceExtra(intent: Intent): UsbDevice? =
-        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-        else intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -140,6 +107,9 @@ class MainActivity : Activity() {
 
         tileServer = TileCacheServer(this).apply { start() }
         simulator = SimulatorEngine(::handleH9Event)
+        voiceAudio = VoiceAudioEngine { rxPct, txPct ->
+            emitJs("audio_vu", JSONObject().put("rx", rxPct).put("tx", txPct))
+        }
         issTracker = IssTracker(
             onTelemetry = { t ->
                 val trackArr = JSONArray()
@@ -173,21 +143,6 @@ class MainActivity : Activity() {
             val cached = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_ISS_TLE, "") ?: ""
             setCachedTle(cached)
         }
-        usbTransport = UsbSerialTransport(
-            this,
-            onEvent = ::handleH9Event,
-            onState = { connected, info ->
-                if (connected) {
-                    bleTransport.disconnect()
-                    simulator.stop()
-                    activeTransport = "USB"
-                } else if (activeTransport == "USB") {
-                    activeTransport = "OFFLINE"
-                }
-                statusText = info
-                emitTransportState()
-            }
-        )
         bleTransport = BleKissTransport(
             this,
             onEvent = ::handleH9Event,
@@ -203,14 +158,19 @@ class MainActivity : Activity() {
             },
             onState = { connected, info ->
                 if (connected) {
-                    usbTransport.disconnect()
                     simulator.stop()
                     activeTransport = "BLE"
                 } else if (activeTransport == "BLE") {
                     activeTransport = "OFFLINE"
+                    stopPhoneAudio()
                 }
                 statusText = info
                 emitTransportState()
+            },
+            onMtuReady = { chunk ->
+                if (phoneAudioOn && activeTransport == "BLE") {
+                    sendCommandBytes(KissCodec.cmdAudioCfg(true, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
+                }
             }
         )
 
@@ -262,6 +222,7 @@ class MainActivity : Activity() {
                         startActivityForResult(pick, REQ_FILE_PICK)
                         true
                     }.getOrElse {
+                        fileUploadCb?.onReceiveValue(null)
                         fileUploadCb = null
                         false
                     }
@@ -283,39 +244,10 @@ class MainActivity : Activity() {
         }
         setContentView(webView)
 
-        registerUsbReceiver()
         requestRuntimePermissions()
         startPhoneLocation()
 
         webView.loadUrl("file:///android_asset/index.html")
-
-        // Auto-attach USB if TD-H9 is already connected on launch
-        val attached = if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usbDeviceExtra(intent) else null
-        (attached ?: usbTransport.findH9Device())?.let { dev ->
-            if (usbTransport.hasPermission(dev)) connectUsbInternal(dev)
-        }
-    }
-
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            val dev = usbDeviceExtra(intent) ?: usbTransport.findH9Device()
-            if (dev != null) connectUsbInternal(dev)
-        }
-    }
-
-    private fun registerUsbReceiver() {
-        val filter = IntentFilter().apply {
-            addAction(UsbSerialTransport.ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(usbReceiver, filter, RECEIVER_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(usbReceiver, filter)
-        }
     }
 
     private fun requiredPermissions(): List<String> {
@@ -345,7 +277,16 @@ class MainActivity : Activity() {
             startPhoneLocation()
         } else if (requestCode == REQ_MEDIA_PERMS) {
             pendingMediaReq?.let { req ->
-                req.grant(req.resources)
+                val grantedRes = req.resources.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        else -> false
+                    }
+                }.toTypedArray()
+                if (grantedRes.isNotEmpty()) req.grant(grantedRes) else req.deny()
                 pendingMediaReq = null
             }
         }
@@ -380,16 +321,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun connectUsbInternal(dev: UsbDevice? = usbTransport.findH9Device()) {
-        usbTransport.connect(dev)
-    }
-
     private fun sendCommandBytes(bytes: ByteArray) {
         when (activeTransport) {
-            "USB" -> usbTransport.sendRaw(bytes)
             "BLE" -> bleTransport.sendRaw(bytes)
             "DEMO" -> simulator.handleCommand(bytes)
         }
+    }
+
+    private fun sendAudioBytes(bytes: ByteArray) {
+        when (activeTransport) {
+            "BLE" -> bleTransport.sendAudioRaw(bytes)
+            "DEMO" -> simulator.handleCommand(bytes)
+        }
+    }
+
+    private fun stopPhoneAudio() {
+        phoneAudioOn = false
+        if (::voiceAudio.isInitialized) voiceAudio.shutdown()
     }
 
     private fun handleH9Event(ev: KissCodec.H9Event) {
@@ -451,12 +399,52 @@ class MainActivity : Activity() {
                 )
             }
             is KissCodec.H9Event.TxAckEvent -> {
-                if (ev.code == 3 || !ev.ok) pttHeld = false
+                if (ev.code == 3 || !ev.ok) {
+                    pttHeld = false
+                    voiceAudio.stopTx()
+                    if (phoneAudioOn) voiceAudio.resumeRx()
+                }
                 emitJs("tx_ack", JSONObject().put("ok", ev.ok).put("code", ev.code))
+            }
+            is KissCodec.H9Event.AudioRxEvent -> {
+                if (phoneAudioOn) voiceAudio.feedRxFrame(ev.rawFrame)
+            }
+            is KissCodec.H9Event.AudioStatEvent -> {
+                emitJs(
+                    "audio_stat",
+                    JSONObject()
+                        .put("flags", ev.flags)
+                        .put("enabled", ev.enabled)
+                        .put("adcActive", ev.adcActive)
+                        .put("txDacActive", ev.txDacActive)
+                        .put("squelchOpen", ev.squelchOpen)
+                        .put("adcErr", ev.adcErr)
+                        .put("adcMask", ev.adcMask)
+                        .put("peakPct", ev.peakPct)
+                        .put("bkMicLevel", ev.bkMicLevel)
+                )
             }
             is KissCodec.H9Event.AprsFrameEvent -> {
                 val p = ev.packet ?: return
                 emitAprsPacket(p, "RF")
+            }
+            is KissCodec.H9Event.ChannelDataEvent -> {
+                val ch = ev.channel
+                emitJs(
+                    "radio_channel",
+                    JSONObject()
+                        .put("number", ch.number)
+                        .put("name", ch.name)
+                        .put("rxFreq10", ch.rxFreq10)
+                        .put("txFreq10", ch.txFreq10)
+                        .put("rxToneRaw", ch.rxToneRaw)
+                        .put("txToneRaw", ch.txToneRaw)
+                        .put("rxToneLabel", ch.rxToneLabel)
+                        .put("txToneLabel", ch.txToneLabel)
+                        .put("am", ch.am)
+                        .put("narrow", ch.narrow)
+                        .put("power", ch.power)
+                )
             }
             is KissCodec.H9Event.UnknownEvent -> Unit
         }
@@ -488,37 +476,43 @@ class MainActivity : Activity() {
     }
 
     private fun emitTransportState() {
-        val usbDev = usbTransport.findH9Device()
         emitJs(
             "transport",
             JSONObject()
                 .put("transport", activeTransport)
                 .put("status", statusText)
-                .put("usbPresent", usbDev != null)
-                .put("usbName", usbDev?.productName ?: "Tidradio TD-H9")
         )
     }
 
     private fun emitJs(type: String, payload: JSONObject) {
         if (!webReady) return
         val wrapper = JSONObject().put("type", type).put("data", payload).toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
         mainHandler.post {
+            if (!webReady || isDestroyed || isFinishing) return@post
             webView.evaluateJavascript("window.H9 && window.H9.onEvent($wrapper);", null)
         }
     }
 
     override fun onDestroy() {
+        webReady = false
+        runCatching { pendingMediaReq?.deny() }
+        pendingMediaReq = null
+        runCatching { fileUploadCb?.onReceiveValue(null) }
+        fileUploadCb = null
+        mainHandler.removeCallbacksAndMessages(null)
         if (pttHeld) {
             runCatching { sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10)) }
         }
-        runCatching { unregisterReceiver(usbReceiver) }
         runCatching {
             val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             lm.removeUpdates(locationListener)
         }
-        usbTransport.disconnect()
         bleTransport.disconnect()
         simulator.shutdown()
+        chSyncCancelled.set(true)
+        stopPhoneAudio()
         issTracker.shutdown()
         aprsIs.shutdown()
         tileServer.stop()
@@ -535,13 +529,10 @@ class MainActivity : Activity() {
         fun getInitConfig(): String {
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val savedJson = prefs.getString(KEY_APP_STATE, "") ?: ""
-            val usbDev = usbTransport.findH9Device()
             return JSONObject()
                 .put("tileBaseUrl", "http://127.0.0.1:${tileServer.port}")
                 .put("transport", activeTransport)
                 .put("status", statusText)
-                .put("usbPresent", usbDev != null)
-                .put("usbName", usbDev?.productName ?: "Tidradio TD-H9")
                 .put("savedState", savedJson)
                 .toString()
         }
@@ -555,13 +546,13 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun connectUsb(): Boolean {
-            return usbTransport.connect()
-        }
-
-        @JavascriptInterface
         fun startBleScan(): Boolean {
-            if (requiredPermissions().any { it.contains("BLUETOOTH") }) {
+            val missingBt = if (Build.VERSION.SDK_INT >= 31) {
+                listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (missingBt) {
                 mainHandler.post { requestRuntimePermissions() }
                 return false
             }
@@ -575,7 +566,7 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun startDemo() {
-            usbTransport.disconnect()
+            stopPhoneAudio()
             bleTransport.disconnect()
             activeTransport = "DEMO"
             statusText = "Demo Simulator Active (144.800)"
@@ -586,8 +577,9 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun disconnect() {
+            chSyncCancelled.set(true)
             if (pttHeld) sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10))
-            usbTransport.disconnect()
+            stopPhoneAudio()
             bleTransport.disconnect()
             simulator.stop()
             activeTransport = "OFFLINE"
@@ -628,12 +620,83 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun setPhoneAudio(enable: Boolean, squelchDb: Int, adcMask: Int, rxGain: Int, txVol: Int): Boolean {
+            audioSq = squelchDb.coerceIn(0, 255)
+            audioMask = KissCodec.sanitizeAdcMask(adcMask)
+            audioRxGain = rxGain.coerceIn(0, 14)
+            audioTxVol = txVol.coerceIn(0, 30)
+            if (enable) {
+                if (activeTransport == "OFFLINE") return false
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    mainHandler.post {
+                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMS)
+                    }
+                }
+                if (!voiceAudio.startRx()) return false
+                phoneAudioOn = true
+                val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
+                sendCommandBytes(KissCodec.cmdAudioCfg(true, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
+                return true
+            } else {
+                stopPhoneAudio()
+                val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
+                sendCommandBytes(KissCodec.cmdAudioCfg(false, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
+                return true
+            }
+        }
+
+        @JavascriptInterface
         fun voicePtt(on: Boolean, freq10: Long): Boolean {
             val f = if (freq10 > 0L) freq10 else lastFreq10
             if (on && !KissCodec.isTxBandAllowed(f)) return false
             if (on && activeTransport == "OFFLINE") return false
             pttHeld = on
-            sendCommandBytes(KissCodec.cmdVoicePtt(on, f))
+            if (on) {
+                if (phoneAudioOn) voiceAudio.pauseRx()
+                sendCommandBytes(KissCodec.cmdVoicePtt(true, f))
+                if (phoneAudioOn) {
+                    voiceAudio.startTx { frame -> sendAudioBytes(KissCodec.cmdAudioTx(frame)) }
+                }
+            } else {
+                voiceAudio.stopTx()
+                sendCommandBytes(KissCodec.cmdVoicePtt(false, f))
+                if (phoneAudioOn) voiceAudio.resumeRx()
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun rfCfg(txFreq10: Long, rxToneRaw: Int, txToneRaw: Int, narrow: Boolean, power: Int) {
+            sendCommandBytes(KissCodec.cmdRfCfg(txFreq10, rxToneRaw, txToneRaw, narrow, power))
+        }
+
+        @JavascriptInterface
+        fun syncRadioChannels(): Boolean {
+            if (activeTransport == "OFFLINE") return false
+            if (!chSyncBusy.compareAndSet(false, true)) return false
+            chSyncCancelled.set(false)
+            Thread({
+                try {
+                    var start = 1
+                    while (start <= 199 && !chSyncCancelled.get() && activeTransport != "OFFLINE") {
+                        val cnt = minOf(8, 200 - start)
+                        emitJs(
+                            "ch_sync_state",
+                            JSONObject().put("running", true).put("progress", start).put("total", 199)
+                        )
+                        sendCommandBytes(KissCodec.cmdChRead(start, cnt))
+                        start += 8
+                        Thread.sleep(if (activeTransport == "DEMO") 8L else 70L)
+                    }
+                } catch (_: InterruptedException) {
+                } finally {
+                    chSyncBusy.set(false)
+                    emitJs(
+                        "ch_sync_state",
+                        JSONObject().put("running", false).put("progress", 199).put("total", 199)
+                    )
+                }
+            }, "H9-ChSync").start()
             return true
         }
 
@@ -756,15 +819,22 @@ class MainActivity : Activity() {
             if (text.isBlank()) return
             mainHandler.post {
                 if (tts == null) {
+                    pendingTtsText = text
                     tts = TextToSpeech(this@MainActivity) { st ->
                         if (st == TextToSpeech.SUCCESS) {
                             runCatching { tts?.language = Locale.getDefault() }
                             ttsReady = true
-                            tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "h9_tts")
+                            val toSpeak = pendingTtsText
+                            pendingTtsText = null
+                            if (!toSpeak.isNullOrBlank()) {
+                                tts?.speak(toSpeak, TextToSpeech.QUEUE_ADD, null, "h9_tts")
+                            }
                         }
                     }
                 } else if (ttsReady) {
                     tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "h9_tts")
+                } else {
+                    pendingTtsText = text
                 }
             }
         }
@@ -885,47 +955,57 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun loadSatPasses(lat: Double, lon: Double, refreshOnline: Boolean) {
+            if (!satBusy.compareAndSet(false, true)) return
             Thread({
-                val jsonArr = runCatching { issTracker.computeSatellitesJson(lat, lon, refreshOnline) }.getOrDefault("[]")
-                emitJs("sat_passes", JSONObject().put("items", JSONArray(jsonArr)))
+                try {
+                    val jsonArr = runCatching { issTracker.computeSatellitesJson(lat, lon, refreshOnline) }.getOrDefault("[]")
+                    emitJs("sat_passes", JSONObject().put("items", JSONArray(jsonArr)))
+                } finally {
+                    satBusy.set(false)
+                }
             }, "H9-SatPasses").start()
         }
 
         @JavascriptInterface
         fun fetchSolarWeather() {
+            if (!solarBusy.compareAndSet(false, true)) return
             Thread({
-                val kpJson = fetchHttpText("https://services.swpc.noaa.gov/json/planetary_k_index_1m.json")
-                val sfiJson = fetchHttpText("https://services.swpc.noaa.gov/json/f107_cm_flux.json")
-                var kp = -1.0
-                var obsTime = ""
-                var sfi = -1.0
-                runCatching {
-                    if (!kpJson.isNullOrBlank()) {
-                        val arr = JSONArray(kpJson)
-                        if (arr.length() > 0) {
-                            val last = arr.getJSONObject(arr.length() - 1)
-                            kp = last.optDouble("kp_index", last.optDouble("estimated_kp", -1.0))
-                            obsTime = last.optString("time_tag", "")
+                try {
+                    val kpJson = fetchHttpText("https://services.swpc.noaa.gov/json/planetary_k_index_1m.json")
+                    val sfiJson = fetchHttpText("https://services.swpc.noaa.gov/json/f107_cm_flux.json")
+                    var kp = -1.0
+                    var obsTime = ""
+                    var sfi = -1.0
+                    runCatching {
+                        if (!kpJson.isNullOrBlank()) {
+                            val arr = JSONArray(kpJson)
+                            if (arr.length() > 0) {
+                                val last = arr.getJSONObject(arr.length() - 1)
+                                kp = last.optDouble("kp_index", last.optDouble("estimated_kp", -1.0))
+                                obsTime = last.optString("time_tag", "")
+                            }
                         }
                     }
-                }
-                runCatching {
-                    if (!sfiJson.isNullOrBlank()) {
-                        val arr = JSONArray(sfiJson)
-                        if (arr.length() > 0) {
-                            val last = arr.getJSONObject(arr.length() - 1)
-                            sfi = last.optDouble("flux", -1.0)
+                    runCatching {
+                        if (!sfiJson.isNullOrBlank()) {
+                            val arr = JSONArray(sfiJson)
+                            if (arr.length() > 0) {
+                                val last = arr.getJSONObject(arr.length() - 1)
+                                sfi = last.optDouble("flux", -1.0)
+                            }
                         }
                     }
+                    emitJs(
+                        "solar_weather",
+                        JSONObject()
+                            .put("ok", kp >= 0.0 || sfi >= 0.0)
+                            .put("kp", kp)
+                            .put("sfi", sfi)
+                            .put("obsTime", obsTime)
+                    )
+                } finally {
+                    solarBusy.set(false)
                 }
-                emitJs(
-                    "solar_weather",
-                    JSONObject()
-                        .put("ok", kp >= 0.0 || sfi >= 0.0)
-                        .put("kp", kp)
-                        .put("sfi", sfi)
-                        .put("obsTime", obsTime)
-                )
             }, "H9-Solar").start()
         }
 
@@ -933,7 +1013,7 @@ class MainActivity : Activity() {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 6000
-                setRequestProperty("User-Agent", "H9Command/1.2.0")
+                setRequestProperty("User-Agent", "H9Command/1.5.0")
             }
             try {
                 if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null

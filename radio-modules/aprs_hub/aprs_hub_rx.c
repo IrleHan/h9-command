@@ -140,7 +140,7 @@ unsigned module_main(const struct h9_api *api, unsigned self)
             draw_list();
         } else if (key == KEY_0) {
             H->mon_on ^= 1u;
-            hub_speaker(H->mon_on);
+            hub_set_mon(H->mon_on);
             draw_list();
         } else if (count && key == H9_KEY_UP) {
             H->sel = (H->sel > 0u) ? (uint8_t)(H->sel - 1u) : (uint8_t)(count - 1u);

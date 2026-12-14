@@ -40,4 +40,23 @@ class IssTrackerTest {
         val (dDown, _) = IssTracker.computeDopplerHz(tle, 39.9208, 32.8541, 1796817600.0, 145.800, 145.990)
         assertTrue("VHF Doppler shift must stay within +/-4 kHz", kotlin.math.abs(dDown) < 4000.0)
     }
+
+    @Test
+    fun parseTleCatalogAndAllAmateurSatsPropagateSafely() {
+        val catalogText = IssTracker.AMATEUR_SATS.joinToString("\n") { it.fallbackTle }
+        val catalog = IssTracker.parseTleCatalog(catalogText)
+        assertEquals(IssTracker.AMATEUR_SATS.size, catalog.size)
+
+        for (sat in IssTracker.AMATEUR_SATS) {
+            val tle = catalog[sat.catnr]
+            assertNotNull("Missing TLE for ${sat.name}", tle)
+            val (lat, lon, alt) = IssTracker.propagateTle(tle!!, 1796817600.0)
+            assertTrue("lat invalid for ${sat.name}: $lat", lat in -90.0..90.0 && lat.isFinite())
+            assertTrue("lon invalid for ${sat.name}: $lon", lon in -180.0..180.0 && lon.isFinite())
+            assertTrue("alt invalid for ${sat.name}: $alt", alt in 200.0..40000.0 && alt.isFinite())
+            val (dDown, dUp) = IssTracker.computeDopplerHz(tle, 39.9208, 32.8541, 1796817600.0, sat.downMhz, sat.upMhz)
+            assertTrue(dDown.isFinite() && dUp.isFinite())
+            if (sat.upMhz == 0.0) assertEquals(0.0, dUp, 0.001)
+        }
+    }
 }

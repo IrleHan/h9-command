@@ -25,7 +25,8 @@ class BleKissTransport(
     private val context: Context,
     private val onEvent: (KissCodec.H9Event) -> Unit,
     private val onScanDevice: (name: String, address: String, rssi: Int, hasKissService: Boolean) -> Unit,
-    private val onState: (connected: Boolean, info: String) -> Unit
+    private val onState: (connected: Boolean, info: String) -> Unit,
+    private val onMtuReady: (chunkSize: Int) -> Unit = {}
 ) {
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("00000001-ba2a-46c9-ae49-01b0961f68bb")
@@ -37,18 +38,28 @@ class BleKissTransport(
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = btManager.adapter
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var gatt: BluetoothGatt? = null
-    private var writeChar: BluetoothGattCharacteristic? = null
-    private var notifyChar: BluetoothGattCharacteristic? = null
-    private var scanning = false
-    private var connected = false
-    private var chunkSize = 20
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var writeChar: BluetoothGattCharacteristic? = null
+    @Volatile private var notifyChar: BluetoothGattCharacteristic? = null
+    @Volatile private var scanning = false
+    @Volatile private var connected = false
+    @Volatile private var chunkSize = 20
     private val writeQueue = ConcurrentLinkedQueue<ByteArray>()
     private val writing = AtomicBoolean(false)
+    private val servicesRequested = AtomicBoolean(false)
     private val seen = mutableSetOf<String>()
+    private val framerLock = Any()
 
     private val framer = KissCodec.KissStreamFramer { cmd, payload ->
         onEvent(KissCodec.parseFrame(cmd, payload))
+    }
+
+    private val stopScanRunnable = Runnable { stopScan() }
+    private var mtuFallbackRunnable: Runnable? = null
+    private val writeTimeoutRunnable = Runnable {
+        if (writing.compareAndSet(true, false) && isConnected()) {
+            pumpWrite()
+        }
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -76,13 +87,21 @@ class BleKissTransport(
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
-        scanner.startScan(null, settings, scanCallback)
-        scanning = true
-        mainHandler.postDelayed({ stopScan() }, 10_000L)
-        return true
+        return try {
+            scanner.startScan(null, settings, scanCallback)
+            scanning = true
+            mainHandler.removeCallbacks(stopScanRunnable)
+            mainHandler.postDelayed(stopScanRunnable, 10_000L)
+            true
+        } catch (_: SecurityException) {
+            scanning = false
+            onState(false, "Bluetooth permission required")
+            false
+        }
     }
 
     fun stopScan() {
+        mainHandler.removeCallbacks(stopScanRunnable)
         if (!scanning) return
         scanning = false
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
@@ -93,22 +112,41 @@ class BleKissTransport(
     fun connect(address: String) {
         stopScan()
         disconnect()
-        val dev = adapter?.getRemoteDevice(address) ?: run {
+        val dev = runCatching { adapter?.getRemoteDevice(address) }.getOrNull() ?: run {
             onState(false, "Invalid BLE address")
             return
         }
-        onState(false, "Connecting BLE ${dev.name ?: address}...")
-        framer.reset()
+        val devLabel = runCatching { dev.name }.getOrNull() ?: address
+        onState(false, "Connecting BLE $devLabel...")
+        synchronized(framerLock) { framer.reset() }
         chunkSize = 20
+        servicesRequested.set(false)
         writeQueue.clear()
         writing.set(false)
-        gatt = dev.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        try {
+            gatt = dev.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt == null) onState(false, "BLE connectGatt returned null")
+        } catch (_: SecurityException) {
+            onState(false, "Bluetooth connect permission required")
+        }
     }
+
+    fun negotiatedChunkSize(): Int = chunkSize.coerceIn(20, 180)
 
     fun sendRaw(bytes: ByteArray) {
         if (!isConnected() || writeChar == null) return
+        enqueueChunks(bytes)
+    }
+
+    fun sendAudioRaw(bytes: ByteArray) {
+        if (!isConnected() || writeChar == null) return
+        if (writeQueue.size > 10) return
+        enqueueChunks(bytes)
+    }
+
+    private fun enqueueChunks(bytes: ByteArray) {
         var off = 0
-        val step = chunkSize.coerceIn(20, 180)
+        val step = negotiatedChunkSize()
         while (off < bytes.size) {
             val end = (off + step).coerceAtMost(bytes.size)
             writeQueue.add(bytes.copyOfRange(off, end))
@@ -117,7 +155,7 @@ class BleKissTransport(
         pumpWrite()
     }
 
-    private fun pumpWrite() {
+    private fun pumpWrite(retriesLeft: Int = 1) {
         val g = gatt ?: return
         val ch = writeChar ?: return
         if (!writing.compareAndSet(false, true)) return
@@ -126,9 +164,15 @@ class BleKissTransport(
             writing.set(false)
             return
         }
-        val ok = writeCharBytes(g, ch, next)
-        if (!ok) {
+        val ok = runCatching { writeCharBytes(g, ch, next) }.getOrDefault(false)
+        if (ok) {
+            mainHandler.removeCallbacks(writeTimeoutRunnable)
+            mainHandler.postDelayed(writeTimeoutRunnable, 1500L)
+        } else {
             writing.set(false)
+            if (retriesLeft > 0 && isConnected()) {
+                mainHandler.postDelayed({ pumpWrite(retriesLeft - 1) }, 40L)
+            }
         }
     }
 
@@ -148,23 +192,53 @@ class BleKissTransport(
     }
 
     @Suppress("DEPRECATION")
-    private fun enableNotifications(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+    private fun enableNotifications(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
         g.setCharacteristicNotification(ch, true)
-        val cccd = ch.getDescriptor(CCCD_UUID) ?: return
-        if (Build.VERSION.SDK_INT >= 33) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        val cccd = ch.getDescriptor(CCCD_UUID) ?: return false
+        return if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
         } else {
             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             g.writeDescriptor(cccd)
         }
     }
 
+    private fun cancelCallbacks() {
+        mainHandler.removeCallbacks(writeTimeoutRunnable)
+        mtuFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        mtuFallbackRunnable = null
+    }
+
+    private fun triggerDiscoverServices(g: BluetoothGatt) {
+        if (g !== gatt) return
+        mtuFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        mtuFallbackRunnable = null
+        if (servicesRequested.compareAndSet(false, true)) {
+            val started = runCatching { g.discoverServices() }.getOrDefault(false)
+            if (!started) {
+                onState(false, "BLE service discovery could not start")
+                disconnect()
+            }
+        }
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) {
+                runCatching { g.close() }
+                return
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                g.requestMtu(247)
-                g.discoverServices()
+                val mtuStarted = runCatching { g.requestMtu(247) }.getOrDefault(false)
+                if (!mtuStarted) {
+                    triggerDiscoverServices(g)
+                } else {
+                    val fb = Runnable { triggerDiscoverServices(g) }
+                    mtuFallbackRunnable = fb
+                    mainHandler.postDelayed(fb, 1800L)
+                }
             } else {
+                cancelCallbacks()
                 connected = false
                 writeChar = null
                 notifyChar = null
@@ -177,16 +251,22 @@ class BleKissTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
                 chunkSize = (mtu - 3).coerceIn(20, 180)
             }
+            if (isConnected()) onMtuReady(negotiatedChunkSize())
+            triggerDiscoverServices(g)
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 onState(false, "BLE service discovery failed")
+                disconnect()
                 return
             }
+            runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
             val svc = g.getService(SERVICE_UUID)
             writeChar = svc?.getCharacteristic(WRITE_UUID)
             notifyChar = svc?.getCharacteristic(NOTIFY_UUID)
@@ -195,18 +275,32 @@ class BleKissTransport(
                 disconnect()
                 return
             }
-            enableNotifications(g, notifyChar!!)
+            if (!enableNotifications(g, notifyChar!!)) {
+                onState(false, "BLE notification setup failed")
+                disconnect()
+            }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            if (descriptor.uuid == CCCD_UUID && status == BluetoothGatt.GATT_SUCCESS) {
-                connected = true
-                onState(true, "BLE ${g.device.name ?: g.device.address}")
-                sendRaw(KissCodec.cmdPing())
+            if (g !== gatt) return
+            if (descriptor.uuid == CCCD_UUID) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    connected = true
+                    runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+                    val devLabel = runCatching { g.device.name }.getOrNull() ?: g.device.address
+                    onState(true, "BLE $devLabel")
+                    onMtuReady(negotiatedChunkSize())
+                    sendRaw(KissCodec.cmdPing())
+                } else {
+                    onState(false, "BLE notification enable failed ($status)")
+                    disconnect()
+                }
             }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt) return
+            mainHandler.removeCallbacks(writeTimeoutRunnable)
             writing.set(false)
             if (!writeQueue.isEmpty()) pumpWrite()
         }
@@ -214,26 +308,30 @@ class BleKissTransport(
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            if (g !== gatt) return
             val v = ch.value ?: return
-            framer.feed(v, v.size)
+            synchronized(framerLock) { framer.feed(v, v.size) }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
-            framer.feed(value, value.size)
+            if (g !== gatt) return
+            synchronized(framerLock) { framer.feed(value, value.size) }
         }
     }
 
     fun disconnect() {
         stopScan()
+        cancelCallbacks()
         connected = false
+        servicesRequested.set(false)
         writeChar = null
         notifyChar = null
         writeQueue.clear()
         writing.set(false)
         gatt?.let {
+            gatt = null
             runCatching { it.disconnect() }
             runCatching { it.close() }
         }
-        gatt = null
     }
 }

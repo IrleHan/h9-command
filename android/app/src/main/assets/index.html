@@ -92,6 +92,17 @@
     <!-- TAB 3: RADIO -->
     <section id="tab-radio" class="tab scroll-tab">
       <div class="card vfo-card">
+        <div class="row-between">
+          <div class="seg small" id="radio-mode-seg">
+            <button data-rmode="vfo" class="active" type="button">VFO</button>
+            <button data-rmode="ch" type="button">CHANNEL</button>
+          </div>
+          <div id="ch-active-bar" class="row-actions hidden">
+            <button id="btn-ch-prev" class="mini-btn" type="button">&lt;</button>
+            <span id="ch-active-lbl" class="badge">CH --</span>
+            <button id="btn-ch-next" class="mini-btn" type="button">&gt;</button>
+          </div>
+        </div>
         <div class="vfo-row">
           <div id="vfo-freq-btn" class="vfo-digits" role="button" tabindex="0">144.80000</div>
           <div class="vfo-meta">
@@ -99,6 +110,7 @@
             <span id="vfo-band-tag" class="badge">2M HAM TX OK</span>
           </div>
         </div>
+        <div id="vfo-rf-summary" class="muted small mono">TX: Simplex &middot; Tone: OFF &middot; WIDE &middot; LOW</div>
         <div class="vfo-steps">
           <button class="step-btn" data-step="-100000" type="button">-1M</button>
           <button class="step-btn" data-step="-2500" type="button">-25k</button>
@@ -126,6 +138,87 @@
 
       <div class="card">
         <div class="card-head">
+          <span>RF Config (Repeater / Tone / Power)</span>
+          <button id="btn-rf-copy-tone" class="mini-btn" type="button">TX=RX TONE</button>
+        </div>
+        <div class="form-grid">
+          <label>Repeater Offset
+            <select id="rf-offset">
+              <option value="0">Simplex (0)</option>
+              <option value="-60000">-600 kHz (2m)</option>
+              <option value="60000">+600 kHz (2m)</option>
+              <option value="-760000">-7.6 MHz (70cm EU/TR)</option>
+              <option value="760000">+7.6 MHz</option>
+              <option value="-160000">-1.6 MHz</option>
+              <option value="160000">+1.6 MHz</option>
+              <option value="-500000">-5.0 MHz</option>
+              <option value="500000">+5.0 MHz</option>
+              <option value="custom">Custom TX MHz</option>
+            </select>
+          </label>
+          <label id="rf-custom-tx-wrap" class="hidden">Custom TX (MHz)
+            <input id="rf-custom-tx" type="number" step="0.005" min="18" max="600" value="145.000" />
+          </label>
+          <label>RX Tone
+            <select id="rf-rx-tone"></select>
+          </label>
+          <label>TX Tone
+            <select id="rf-tx-tone"></select>
+          </label>
+        </div>
+        <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+          <div class="row-actions">
+            <span class="small muted">BW</span>
+            <div class="seg small" id="rf-bw-seg">
+              <button data-bw="0" class="active" type="button">WIDE 25k</button>
+              <button data-bw="1" type="button">NARROW 12.5k</button>
+            </div>
+          </div>
+          <div class="row-actions">
+            <span class="small muted">PWR</span>
+            <div class="seg small" id="rf-pwr-seg">
+              <button data-pwr="0" class="active" type="button">LOW</button>
+              <button data-pwr="1" type="button">MID</button>
+              <button data-pwr="2" type="button">HIGH</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Phone Voice Audio (Silent Radio)</span>
+          <div class="row-actions">
+            <span id="audio-stat-badge" class="badge">OFF</span>
+            <button id="btn-phone-audio" class="mini-btn primary" type="button">PHONE AUDIO: OFF</button>
+          </div>
+        </div>
+        <div class="meter-box">
+          <div class="meter-labels">
+            <span id="audio-vu-text">RX 0% | TX 0% | PC6+PA0 (--)</span>
+          </div>
+          <div class="meter-track"><div id="audio-vu-fill" class="meter-fill"></div></div>
+        </div>
+        <div class="form-grid" style="margin-top:8px;">
+          <label>Audio Source Pin
+            <select id="audio-adc-mask">
+              <option value="0" selected>PC6 + PA0=0 (TD-H9 Silent RX)</option>
+            </select>
+          </label>
+          <label>Audio Squelch (<span id="audio-sq-lbl">0</span> dB)
+            <input id="audio-sq" type="range" min="0" max="90" step="2" value="0" />
+          </label>
+          <label>RX Gain (<span id="audio-rx-gain-lbl">4</span> / 14)
+            <input id="audio-rx-gain" type="range" min="0" max="14" step="1" value="4" />
+          </label>
+          <label>TX DAC Vol (<span id="audio-tx-vol-lbl">24</span> / 30)
+            <input id="audio-tx-vol" type="range" min="0" max="30" step="1" value="24" />
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <span>Close Call (Near-Field RF Counter)</span>
           <div class="row-actions">
             <select id="catch-band">
@@ -142,12 +235,17 @@
 
       <div class="card">
         <div class="card-head">
-          <span>Saved Memory Channels</span>
+          <span>Channels (<span id="ch-count">0</span>)</span>
           <div class="row-actions">
-            <span id="ch-count" class="muted">0</span>
+            <div class="seg small" id="ch-bank-seg">
+              <button data-bank="radio" class="active" type="button">RADIO (1-199)</button>
+              <button data-bank="app" type="button">APP SAVED</button>
+            </div>
+            <button id="btn-ch-sync" class="mini-btn primary" type="button">SYNC RADIO</button>
             <button id="btn-ch-clear" class="mini-btn danger" type="button">CLR</button>
           </div>
         </div>
+        <div id="ch-sync-status" class="muted small">Tap SYNC RADIO to read TD-H9 channels 1..199, or switch to APP SAVED.</div>
         <div id="channel-list" class="list-box"></div>
       </div>
     </section>
@@ -368,14 +466,13 @@
         <button class="icon-btn close-modal" type="button">&times;</button>
       </div>
       <div class="conn-actions">
-        <button id="btn-usb-conn" class="ctrl-btn primary full" type="button">Connect via USB-C OTG</button>
-        <button id="btn-ble-scan" class="ctrl-btn full" type="button">Scan Bluetooth LE (TD-H9 KISS)</button>
+        <button id="btn-ble-scan" class="ctrl-btn primary full" type="button">Scan Bluetooth LE (TD-H9 KISS)</button>
         <button id="btn-is-rx-conn" class="ctrl-btn accent full" type="button">Live aprs.fi RX Feed (Internet)</button>
         <button id="btn-iss-conn" class="ctrl-btn accent full" type="button">Track ISS Live (Space Station)</button>
         <button id="btn-demo-start" class="ctrl-btn accent full" type="button">Start Live Demo Simulator (Turkey)</button>
         <button id="btn-disconn" class="ctrl-btn danger full" type="button">Disconnect</button>
       </div>
-      <div id="conn-usb-info" class="muted small"></div>
+      <div id="conn-status-info" class="muted small"></div>
       <div class="card-head" style="margin-top:10px;"><span>Nearby BLE Devices</span></div>
       <div id="ble-list" class="list-box compact"></div>
     </div>

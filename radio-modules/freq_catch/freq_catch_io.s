@@ -36,3 +36,17 @@ catch_internal_spk:
     r4 = 0x01e50820
     call r4
     {pc, r14-r4} = [sp++]
+
+    .globl catch_speaker
+catch_speaker:
+    [--sp] = {rets, r14-r4}
+    r4 = 0x01e52328
+    call r4
+    {pc, r14-r4} = [sp++]
+
+    .globl catch_wake
+catch_wake:
+    [--sp] = {rets, r14-r4}
+    r4 = 0x01e5969c
+    call r4
+    {pc, r14-r4} = [sp++]

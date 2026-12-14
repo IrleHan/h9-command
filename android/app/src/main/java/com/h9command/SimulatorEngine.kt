@@ -5,7 +5,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
 import kotlin.math.exp
+import kotlin.math.sin
 import kotlin.random.Random
 
 class SimulatorEngine(
@@ -14,12 +16,27 @@ class SimulatorEngine(
     private val exec = Executors.newSingleThreadScheduledExecutor()
     private val active = AtomicBoolean(false)
     private var tickTask: ScheduledFuture<*>? = null
+    private var audioTask: ScheduledFuture<*>? = null
 
     @Volatile private var mode = KissCodec.MODE_VFO
     @Volatile private var freq10 = 14_480_000L
     @Volatile private var am = false
     @Volatile private var spk = false
     @Volatile private var txOn = false
+    @Volatile private var audioEnabled = false
+    @Volatile private var audioSquelch = 0
+    @Volatile private var audioMask = 0
+    @Volatile private var audioRxGain = 4
+    @Volatile private var audioTxVol = 24
+    @Volatile private var rfTxFreq10 = 0L
+    @Volatile private var rfRxTone = 0xFFFF
+    @Volatile private var rfTxTone = 0xFFFF
+    @Volatile private var rfNarrow = false
+    @Volatile private var rfPower = 0
+    @Volatile private var simTxFrames = 0
+    @Volatile private var audioSeq = 0
+    @Volatile private var audioStepIdx = 0
+    private var audioPhase = 0.0
     @Volatile private var specStart10 = 14_400_000L
     @Volatile private var specStep10 = 2_500L
     @Volatile private var specBins = 120
@@ -61,6 +78,29 @@ class SimulatorEngine(
         Triple(12_150_000L, 70, 0xFFFF)  // Airband AM
     )
 
+    private data class DemoCh(
+        val num: Int,
+        val name: String,
+        val rx10: Long,
+        val tx10: Long,
+        val rxTone: Int,
+        val txTone: Int,
+        val am: Boolean,
+        val narrow: Boolean,
+        val power: Int
+    )
+
+    private val demoChannels = listOf(
+        DemoCh(1, "APRS TR", 14_480_000L, 14_480_000L, 0xFFFF, 0xFFFF, false, false, 2),
+        DemoCh(2, "ANK R1", 14_562_500L, 14_502_500L, 0x0885, 0x0885, false, false, 2),
+        DemoCh(3, "ANK U1", 43_920_000L, 43_160_000L, 0x0885, 0x0885, false, false, 2),
+        DemoCh(4, "2M CALL", 14_550_000L, 14_550_000L, 0xFFFF, 0xFFFF, false, false, 1),
+        DemoCh(5, "70CM", 43_350_000L, 43_350_000L, 0x8023, 0x8023, false, false, 1),
+        DemoCh(6, "PMR CH1", 44_600_625L, 44_600_625L, 0x0885, 0x0885, false, true, 0),
+        DemoCh(7, "ISS VCE", 14_580_000L, 14_580_000L, 0xFFFF, 0x0670, false, false, 2),
+        DemoCh(8, "AIR 121", 12_150_000L, 12_150_000L, 0xFFFF, 0xFFFF, true, false, 0)
+    )
+
     fun isActive(): Boolean = active.get()
 
     fun updateAnchorGps(lat: Double, lon: Double) {
@@ -87,6 +127,9 @@ class SimulatorEngine(
     fun stop() {
         active.set(false)
         txOn = false
+        audioEnabled = false
+        audioTask?.cancel(false)
+        audioTask = null
         tickTask?.cancel(false)
         tickTask = null
     }
@@ -186,11 +229,106 @@ class SimulatorEngine(
                             txOn = on
                             onEvent(KissCodec.H9Event.TxAckEvent(true, if (on) 2 else 3))
                             emitStatus()
+                            if (audioEnabled) emitAudioStat(if (on) 0 else 18)
+                        }
+                    }
+                    KissCodec.CMD_AUDIO_CFG -> if (payload.size >= 9) {
+                        audioEnabled = payload[3].toInt() != 0
+                        audioSquelch = payload[4].toInt() and 0xFF
+                        audioMask = KissCodec.sanitizeAdcMask(payload[5].toInt() and 0xFF)
+                        audioRxGain = (payload[6].toInt() and 0xFF).coerceIn(0, 15)
+                        audioTxVol = (payload[7].toInt() and 0xFF).coerceIn(0, 30)
+                        if (audioEnabled) {
+                            spk = false
+                            ensureAudioTask()
+                            emitAudioStat(20)
+                            if (mode == KissCodec.MODE_VFO && !txOn) emitSimAudioFrame()
+                        } else {
+                            audioTask?.cancel(false)
+                            audioTask = null
+                            emitAudioStat(0)
+                        }
+                        emitStatus()
+                    }
+                    KissCodec.CMD_AUDIO_TX -> if (payload.size > 7 && audioEnabled && txOn) {
+                        simTxFrames++
+                        val frame = payload.copyOfRange(3, payload.size)
+                        val decoded = ImaAdpcm.decodeFrame(frame)
+                        val peak = ImaAdpcm.rmsPercent(decoded)
+                        emitAudioStat(peak)
+                    }
+                    KissCodec.CMD_RF_CFG -> if (payload.size >= 13) {
+                        rfTxFreq10 = le32(payload, 3)
+                        rfRxTone = le16(payload, 7)
+                        rfTxTone = le16(payload, 9)
+                        rfNarrow = payload[11].toInt() != 0
+                        rfPower = (payload[12].toInt() and 0xFF).coerceIn(0, 2)
+                        emitStatus()
+                    }
+                    KissCodec.CMD_CH_READ -> if (payload.size >= 5) {
+                        val startCh = (payload[3].toInt() and 0xFF).coerceIn(1, 199)
+                        val count = (payload[4].toInt() and 0xFF).coerceIn(1, 8)
+                        val endCh = (startCh + count - 1).coerceAtMost(199)
+                        for (ch in demoChannels) {
+                            if (ch.num in startCh..endCh) {
+                                encodeDemoChannel(ch)?.let { chObj ->
+                                    onEvent(KissCodec.H9Event.ChannelDataEvent(chObj))
+                                }
+                            }
                         }
                     }
                 }
             }
         }.feed(rawKiss)
+    }
+
+    private fun ensureAudioTask() {
+        if (audioTask != null || !active.get()) return
+        audioTask = exec.scheduleAtFixedRate({
+            runCatching {
+                if (active.get() && audioEnabled && mode == KissCodec.MODE_VFO && !txOn) {
+                    emitSimAudioFrame()
+                }
+            }
+        }, 20, 20, TimeUnit.MILLISECONDS)
+    }
+
+    private fun emitSimAudioFrame() {
+        val db = simRssiAt(freq10)
+        if (audioSquelch > 0 && db < audioSquelch) return
+        val pcm = ShortArray(ImaAdpcm.FRAME_SAMPLES)
+        val gainScale = (audioRxGain.coerceIn(0, 15) + 4) / 19.0
+        val amp = 1800.0 * gainScale
+        val step = 2.0 * PI * 650.0 / ImaAdpcm.SAMPLE_RATE
+        for (i in pcm.indices) {
+            val tone = sin(audioPhase) * amp
+            val hiss = Random.nextInt(-180, 181)
+            pcm[i] = (tone + hiss).toInt().coerceIn(-32768, 32767).toShort()
+            audioPhase += step
+            if (audioPhase > 2.0 * PI) audioPhase -= 2.0 * PI
+        }
+        val (encoded, nextIdx) = ImaAdpcm.encodeFrame(pcm, audioSeq, audioStepIdx)
+        audioSeq = (audioSeq + 1) and 0xFF
+        audioStepIdx = nextIdx
+        onEvent(
+            KissCodec.H9Event.AudioRxEvent(
+                encoded[0].toInt() and 0xFF,
+                encoded[1].toInt() and 0xFF,
+                pcm[0].toInt(),
+                encoded
+            )
+        )
+    }
+
+    private fun emitAudioStat(peakPct: Int) {
+        val db = if (txOn) 120 else simRssiAt(freq10)
+        val sqOpen = audioEnabled && !txOn && (audioSquelch == 0 || db >= audioSquelch)
+        val flags = (if (audioEnabled) 1 else 0) or
+            (if (audioEnabled && !txOn && mode == KissCodec.MODE_VFO) 2 else 0) or
+            (if (audioEnabled && txOn) 4 else 0) or
+            (if (sqOpen) 8 else 0)
+        val mic = if (txOn && audioEnabled) (220 + (simTxFrames % 40) * 10) else 0
+        onEvent(KissCodec.H9Event.AudioStatEvent(flags, 0, audioMask, peakPct.coerceIn(0, 100), mic))
     }
 
     private fun step() {
@@ -212,7 +350,10 @@ class SimulatorEngine(
                 off += take
             }
         }
-        if (tickCount % 4L == 0L) emitStatus()
+        if (tickCount % 4L == 0L) {
+            emitStatus()
+            if (audioEnabled) emitAudioStat(if (txOn) 24 else 14)
+        }
         if (mode == KissCodec.MODE_CATCH && tickCount % 28L == 0L) {
             val pool = carriers.filter {
                 when (catchBand) {
@@ -278,6 +419,22 @@ class SimulatorEngine(
         val lonStr = String.format(Locale.US, "%03d%07.4f", lonAbs.toInt(), (lonAbs - lonAbs.toInt()) * 60.0)
         val line = "\$GNRMC,093000.00,A,$latStr,${if (centerLat >= 0) 'N' else 'S'},$lonStr,${if (centerLon >= 0) 'E' else 'W'},0.0,0.0,091226,,,A*00"
         onEvent(KissCodec.H9Event.GpsNmeaEvent(line, KissCodec.parseNmea(line)))
+    }
+
+    private fun encodeDemoChannel(c: DemoCh): KissCodec.RadioChannel? {
+        val rec = ByteArray(25)
+        rec[0] = c.num.toByte()
+        System.arraycopy(KissCodec.encodeBcdFreq10(c.rx10), 0, rec, 1, 4)
+        System.arraycopy(KissCodec.encodeBcdFreq10(c.tx10), 0, rec, 5, 4)
+        rec[9] = (c.rxTone and 0xFF).toByte()
+        rec[10] = ((c.rxTone ushr 8) and 0xFF).toByte()
+        rec[11] = (c.txTone and 0xFF).toByte()
+        rec[12] = ((c.txTone ushr 8) and 0xFF).toByte()
+        rec[15] = (((if (c.narrow) 1 else 0) shl 3) or ((c.power and 3) shl 4)).toByte()
+        rec[16] = (if (c.am) 1 else 0).toByte()
+        val nameBytes = c.name.padEnd(8, ' ').take(8).toByteArray(Charsets.US_ASCII)
+        System.arraycopy(nameBytes, 0, rec, 17, 8)
+        return KissCodec.decodeRadioChannel(rec)
     }
 
     private fun le32(b: ByteArray, o: Int): Long =

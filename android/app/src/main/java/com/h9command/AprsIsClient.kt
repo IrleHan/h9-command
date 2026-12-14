@@ -34,21 +34,25 @@ class AprsIsClient {
             return hash and 0x7FFF
         }
 
+        private fun sanitizeLine(s: String): String =
+            s.replace("\r", "").replace("\n", "")
+
         fun buildDirectPacket(srcCall: String, info: String): String {
-            val src = srcCall.trim().uppercase(Locale.US)
-            return "$src>APH901,TCPIP*:$info"
+            val src = sanitizeLine(srcCall.trim().uppercase(Locale.US))
+            return "$src>APH901,TCPIP*:${sanitizeLine(info)}"
         }
 
         fun buildIGatePacket(rawTnc2: String, gateCall: String): String? {
-            val colon = rawTnc2.indexOf(':')
-            if (colon <= 0 || colon >= rawTnc2.lastIndex) return null
-            val header = rawTnc2.substring(0, colon)
-            val info = rawTnc2.substring(colon + 1)
+            val cleanRaw = sanitizeLine(rawTnc2)
+            val colon = cleanRaw.indexOf(':')
+            if (colon <= 0 || colon >= cleanRaw.lastIndex) return null
+            val header = cleanRaw.substring(0, colon)
+            val info = cleanRaw.substring(colon + 1)
             val upperHdr = header.uppercase(Locale.US)
             if (upperHdr.contains("TCPIP") || upperHdr.contains("NOGATE") || upperHdr.contains("RFONLY")) {
                 return null
             }
-            val gate = gateCall.trim().uppercase(Locale.US)
+            val gate = sanitizeLine(gateCall.trim().uppercase(Locale.US))
             if (gate.isEmpty()) return null
             return "$header,qAR,$gate:$info"
         }
@@ -60,17 +64,17 @@ class AprsIsClient {
             lon: Double,
             radiusKm: Int
         ): String {
-            val cleanCall = callsign.trim().uppercase(Locale.US).ifEmpty { "N0CALL" }
-            val cleanPass = passcode.trim().ifEmpty { "-1" }
+            val cleanCall = sanitizeLine(callsign.trim().uppercase(Locale.US)).ifEmpty { "N0CALL" }
+            val cleanPass = sanitizeLine(passcode.trim()).ifEmpty { "-1" }
             val base = cleanCall.substringBefore('-')
             val group = if (cleanCall == "N0CALL" || base.isEmpty()) "" else " g/$base*"
             return if (radiusKm <= 0) {
-                "user $cleanCall pass $cleanPass vers H9Command 1.0.4 filter t/pmw$group"
+                "user $cleanCall pass $cleanPass vers H9Command 1.3.3 filter t/pmw$group"
             } else {
                 val r = radiusKm.coerceIn(10, 20_000)
                 String.format(
                     Locale.US,
-                    "user %s pass %s vers H9Command 1.0.4 filter r/%.3f/%.3f/%d%s",
+                    "user %s pass %s vers H9Command 1.3.3 filter r/%.3f/%.3f/%d%s",
                     cleanCall,
                     cleanPass,
                     lat,
@@ -115,9 +119,10 @@ class AprsIsClient {
                 listOf(targetHost to targetPort, FALLBACK_HOST to DEFAULT_PORT)
             }
 
+            val cleanPayload = sanitizeLine(tnc2Line)
             var lastErr = "Connection failed"
             for ((h, p) in candidates) {
-                val res = trySend(h, p, cleanCall, cleanPass, tnc2Line)
+                val res = trySend(h, p, cleanCall, cleanPass, cleanPayload)
                 if (res.first) {
                     onResult(true, res.second)
                     return@execute
@@ -145,7 +150,7 @@ class AprsIsClient {
 
             // Read initial server banner (# javAPRSSrvr ...)
             reader.readLine()
-            writer.write("user $call pass $passcode vers H9Command 1.0.2\r\n")
+            writer.write("user $call pass $passcode vers H9Command 1.3.3\r\n")
             writer.flush()
 
             var verified = false

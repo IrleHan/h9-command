@@ -15,6 +15,7 @@
 #define HUB_BAND        (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
 #define HUB_RF_ASLEEP   (*(const volatile uint8_t *)0x11B01u)
 #define HUB_SPK_STATE   (*(const volatile uint8_t *)0x11B4Du)
+#define HUB_BT_SPK      (*(const volatile uint8_t *)(0xC0F0u + 204u))
 #define HUB_SHIFT_MODE  (*(volatile uint8_t *)0x12259u)
 #define HUB_TALKAROUND  (*(volatile uint8_t *)0x12BBAu)
 #define HUB_PTT_BYTE    (*(const volatile uint8_t *)0xC39Du)
@@ -26,7 +27,9 @@
 #define HUB_RING_MASK   2047u
 
 #define HUB_GPIOA_OUT   (*(volatile uint32_t *)0x1E5000u)
+#define HUB_GPIOA_IN    (*(const volatile uint32_t *)0x1E5004u)
 #define HUB_GPIOA_DIR   (*(volatile uint32_t *)0x1E5008u)
+#define hub_refresh()   ((void (*)(unsigned))0x01E58E3Eu)(0u)
 
 #define HUB_NOR_READY   (*(const volatile uint16_t *)0x12234u == 0x5AA5u)
 
@@ -37,7 +40,7 @@ enum {
     HUB_TEXT = 32u,
     HUB_COMMENT = 28u,
     HUB_FRAME_MAX = 124u,
-    HUB_NMEA_MAX = 68u,
+    HUB_NMEA_MAX = 96u,
     HUB_MIN_RX = 1800000u,
     HUB_MAX_RX = 60000000u,
     HUB_DEF_FREQ = 14480000u,
@@ -59,7 +62,7 @@ enum { PAGE_RX = 0, PAGE_RAD = 1, PAGE_TX = 2, PAGE_CFG = 3 };
 struct saved_radio {
     uint32_t rx_freq, tx_freq, gpio_out, gpio_dir;
     uint16_t regs[15];
-    uint8_t mod, band, shift_mode, skip_reload, talkaround, spk, saved, pad;
+    uint8_t mod, band, shift_mode, skip_reload, talkaround, spk, saved, bt_spk;
 };
 
 struct preset_pos {
@@ -109,7 +112,7 @@ struct aprs_hub {
     uint8_t escape, nmea_len, cfg_loaded, cfg_action;
     uint8_t cfg_return, cfg_tab, send_mode, preset_sel;
     uint8_t map_zoom, msg_id, draft_valid, cfg_status;
-    uint8_t ptt_stable, ptt_prev, pad[2];
+    uint8_t ptt_stable, ptt_prev, frame_cmd, pad;
     char gps_lat_str[10];
     char gps_lon_str[10];
     char draft_to[HUB_CALL];
@@ -135,6 +138,7 @@ void hub_retune(void);
 void hub_filter(unsigned frequency);
 void hub_af_select(unsigned mode);
 void hub_speaker(unsigned on);
+void hub_internal_spk(unsigned enabled);
 void hub_wake(void);
 void hub_kiss_tx(const uint8_t *buf, unsigned len);
 void hub_scan_ptt(void);
@@ -143,6 +147,7 @@ void hub_nor_prog(const void *src, uint32_t address, unsigned len);
 
 int hub_open(void);
 void hub_exit_radio(void);
+void hub_set_mon(unsigned on);
 void hub_tune_rx(uint32_t freq, unsigned mon_on);
 int hub_go(const struct h9_api *api, const char *name);
 int hub_poll_ring(void);

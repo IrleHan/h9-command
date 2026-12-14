@@ -12,12 +12,17 @@ void scan_write_reg(unsigned reg, unsigned value);
 void scan_retune(void);
 void scan_filter(unsigned frequency);
 void scan_internal_spk(unsigned enabled);
+void scan_speaker(unsigned on);
+void scan_wake(void);
+#define scan_refresh() ((void (*)(unsigned))0x01E58E3Eu)(0u)
 
-#define SCAN_TICK     (*(const volatile uint32_t *)0x1D8B0u)
-#define SCAN_MOD      (*(volatile uint8_t *)(0x11AD0u + 37u))
-#define SCAN_FREQ     (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
-#define SCAN_BAND     (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
-#define SCAN_BT_SPK   (*(const volatile uint8_t *)(0xC0F0u + 204u))
+#define SCAN_TICK      (*(const volatile uint32_t *)0x1D8B0u)
+#define SCAN_MOD       (*(volatile uint8_t *)(0x11AD0u + 37u))
+#define SCAN_FREQ      (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
+#define SCAN_BAND      (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
+#define SCAN_RF_ASLEEP (*(const volatile uint8_t *)0x11B01u)
+#define SCAN_SPK_STATE (*(const volatile uint8_t *)0x11B4Du)
+#define SCAN_BT_SPK    (*(const volatile uint8_t *)(0xC0F0u + 204u))
 #define CAL_TRIM_UHF  (*(const volatile int16_t *)0x12136u)
 #define CAL_TRIM_VHF  (*(const volatile int16_t *)0x12138u)
 #define SCAN_GPIO_OUT (*(volatile uint32_t *)0x1E5000u)
@@ -90,6 +95,7 @@ struct saved_radio {
     uint8_t mod;
     uint8_t band;
     uint8_t bt_spk;
+    uint8_t spk;
 };
 
 struct hit_entry {
@@ -160,6 +166,7 @@ static void tune_stock(uint32_t freq, unsigned am_mode)
 {
     if (freq < MIN_RX) freq = MIN_RX;
     if (freq > MAX_RX) freq = MAX_RX;
+    if (SCAN_RF_ASLEEP) scan_wake();
     SCAN_MOD = (uint8_t)(am_mode ? 1u : 0u);
     SCAN_FREQ = freq;
     SCAN_BAND = (uint8_t)(freq > 29999999u);
@@ -203,10 +210,12 @@ static void set_audio(unsigned on, uint16_t rx_reg30, unsigned am_mode)
         scan_write_reg(0x30u, (unsigned)(rx_reg30 | 0x0200u));
         SCAN_GPIO_DIR &= ~8u;
         SCAN_GPIO_OUT |= 8u;
+        scan_speaker(1u);
         scan_internal_spk(1u);
     } else {
         scan_write_reg(0x30u, rx_reg30);
         SCAN_GPIO_OUT &= ~8u;
+        scan_speaker(0u);
         scan_internal_spk(0u);
     }
 }
@@ -217,6 +226,7 @@ static void capture_radio(struct saved_radio *s)
     s->mod = SCAN_MOD;
     s->band = SCAN_BAND;
     s->bt_spk = SCAN_BT_SPK;
+    s->spk = SCAN_SPK_STATE & 1u;
     s->gpio_out = SCAN_GPIO_OUT & 8u;
     s->gpio_dir = SCAN_GPIO_DIR & 8u;
     for (unsigned i = 0; i < sizeof preserved_regs; ++i)
@@ -230,11 +240,13 @@ static void restore_radio(const struct saved_radio *s)
     SCAN_MOD = s->mod;
     SCAN_FREQ = s->frequency;
     SCAN_BAND = s->band;
+    scan_refresh();
     scan_retune();
     scan_filter(s->frequency);
     for (unsigned i = 0; i < sizeof preserved_regs; ++i)
         scan_write_reg(preserved_regs[i], s->regs[i]);
     scan_internal_spk(s->bt_spk);
+    scan_speaker(s->spk);
     SCAN_GPIO_OUT = (SCAN_GPIO_OUT & ~8u) | s->gpio_out;
     SCAN_GPIO_DIR = (SCAN_GPIO_DIR & ~8u) | s->gpio_dir;
 }

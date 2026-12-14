@@ -27,6 +27,7 @@ int hub_tx_allowed(uint32_t f)
 }
 #endif
 
+__attribute__((noinline))
 char *hub_str(char *out, const char *s)
 {
     while (*s) *out++ = *s++;
@@ -34,6 +35,7 @@ char *hub_str(char *out, const char *s)
     return out;
 }
 
+__attribute__((noinline))
 char *hub_num(char *out, unsigned v, unsigned width)
 {
     char rev[10];
@@ -68,6 +70,7 @@ void hub_pad(char *buf, char *end, unsigned width)
     buf[width] = 0;
 }
 
+__attribute__((noinline))
 void hub_line(unsigned y, const char *text, uint16_t fg, uint16_t bg)
 {
     unsigned x = gfx_text(UI_LEFT, y, text, 26u, 1u, fg, bg);
@@ -115,6 +118,7 @@ static void capture_radio(struct saved_radio *s)
     s->skip_reload = HUB_SKIP_RELOAD;
     s->talkaround = HUB_TALKAROUND;
     s->spk = HUB_SPK_STATE & 1u;
+    s->bt_spk = HUB_BT_SPK;
     s->gpio_out = HUB_GPIOA_OUT & 8u;
     s->gpio_dir = HUB_GPIOA_DIR & 8u;
     for (unsigned i = 0u; i < sizeof preserved_regs; ++i)
@@ -124,6 +128,20 @@ static void capture_radio(struct saved_radio *s)
 #endif
 
 #ifdef HUB_WITH_TUNE
+void hub_set_mon(unsigned on)
+{
+    if (on) {
+        HUB_GPIOA_DIR &= ~8u;
+        HUB_GPIOA_OUT |= 8u;
+        hub_speaker(1u);
+        hub_internal_spk(1u);
+    } else {
+        HUB_GPIOA_OUT &= ~8u;
+        hub_speaker(0u);
+        hub_internal_spk(0u);
+    }
+}
+
 void hub_tune_rx(uint32_t freq, unsigned mon_on)
 {
     if (freq < HUB_MIN_RX) freq = HUB_MIN_RX;
@@ -137,7 +155,7 @@ void hub_tune_rx(uint32_t freq, unsigned mon_on)
     hub_filter(freq);
     hub_af_select(1u);
     hub_write_reg(0x30u, 0xBFF5u);
-    hub_speaker(mon_on ? 1u : 0u);
+    hub_set_mon(mon_on);
 }
 #endif
 
@@ -156,10 +174,12 @@ void hub_exit_radio(void)
     HUB_RX_FREQ = s->rx_freq;
     HUB_TX_FREQ = s->tx_freq;
     HUB_BAND = s->band;
+    hub_refresh();
     hub_retune();
     hub_filter(s->rx_freq);
     for (unsigned i = 0u; i < sizeof preserved_regs; ++i)
         hub_write_reg(preserved_regs[i], s->regs[i]);
+    hub_internal_spk(s->bt_spk);
     hub_speaker(s->spk);
     HUB_GPIOA_OUT = (HUB_GPIOA_OUT & ~8u) | s->gpio_out;
     HUB_GPIOA_DIR = (HUB_GPIOA_DIR & ~8u) | s->gpio_dir;
@@ -217,7 +237,7 @@ int hub_open(void)
     if (H->switching) H->switching = 0u;
 #endif
     H->keys = (struct h9_key_ramp){0};
-    H->ptt_prev = (HUB_PTT_BYTE == 14u);
+    H->ptt_prev = ((HUB_GPIOA_IN & 0x40u) == 0u || HUB_PTT_BYTE == 14u) ? 1u : 0u;
     H->ptt_stable = H->ptt_prev;
     return fresh;
 }
@@ -256,7 +276,7 @@ int hub_handle_tab(const struct h9_api *api, unsigned key, unsigned cur)
 int hub_ptt_edge(void)
 {
     hub_scan_ptt();
-    uint8_t now = (HUB_PTT_BYTE == 14u) ? 1u : 0u;
+    uint8_t now = ((HUB_GPIOA_IN & 0x40u) == 0u || HUB_PTT_BYTE == 14u) ? 1u : 0u;
     int pressed = 0;
     if (now == H->ptt_prev && now != H->ptt_stable) {
         H->ptt_stable = now;
@@ -430,7 +450,6 @@ char *hub_put_dist(char *out, int32_t lat, int32_t lon)
 
 #if defined(HUB_WITH_RING) || defined(HUB_WITH_GPS)
 static int is_dig(uint8_t c) { return c >= '0' && c <= '9'; }
-static unsigned d_val(uint8_t c) { return is_dig(c) ? (unsigned)(c - '0') : 0u; }
 
 static int all_dig(const char *s, unsigned n)
 {
@@ -448,46 +467,78 @@ static unsigned tenths_str(const char *s)
     return v;
 }
 
-static int parse_nmea_rmc(char *p)
+__attribute__((noinline))
+static int parse_nmea_deg(const char *s, unsigned dd, char pos, char neg, char h,
+                          char *str_out, int32_t *out)
 {
-    const char *f[8];
+    if (!all_dig(s, dd + 2u) || s[dd + 2u] != '.' || !all_dig(s + dd + 3u, 2u) ||
+        (h != pos && h != neg))
+        return 0;
+    for (unsigned i = 0u; i < dd + 5u; ++i) str_out[i] = s[i];
+    str_out[dd + 5u] = h;
+    str_out[dd + 6u] = 0;
+    unsigned deg = 0u;
+    for (unsigned i = 0u; i < dd; ++i) deg = deg * 10u + (unsigned)(s[i] - '0');
+    unsigned min = (unsigned)(s[dd] - '0') * 10u + (unsigned)(s[dd + 1u] - '0');
+    unsigned hun = (unsigned)(s[dd + 3u] - '0') * 10u + (unsigned)(s[dd + 4u] - '0');
+    int32_t v = (int32_t)(deg * 6000u + min * 100u + hun);
+    *out = (h == neg) ? -v : v;
+    return 1;
+}
+
+static int apply_gps_pos(const char *la, char ns, const char *lo, char ew)
+{
+    int32_t lat, lon;
+    if (!parse_nmea_deg(la, 2u, 'N', 'S', ns, H->gps_lat_str, &lat) ||
+        !parse_nmea_deg(lo, 3u, 'E', 'W', ew, H->gps_lon_str, &lon))
+        return 0;
+    H->my_lat = lat;
+    H->my_lon = lon;
+    return 1;
+}
+
+static int parse_nmea_line(char *p)
+{
+    const char *f[10];
     unsigned n = 0u, len = 0u;
     while (p[len]) ++len;
-    if (len < 6u || p[0] != '$' || p[3] != 'R' || p[4] != 'M' || p[5] != 'C') return 0;
-    for (unsigned i = 0u; i < len && n < 8u; ++i)
+    if (len < 6u || p[0] != '$') return 0;
+    for (unsigned i = 0u; i < len && n < 10u; ++i) {
+        if (p[i] == '*') { p[i] = 0; break; }
         if (p[i] == ',') { p[i] = 0; f[n++] = p + i + 1u; }
-    if (n < 7u) return 0;
-    H->gps_seen = 1u;
-    const char *la = f[2], *lo = f[4];
-    unsigned ok = (f[1][0] == 'A' &&
-                   all_dig(la, 4u) && la[4] == '.' && all_dig(la + 5, 2u) && (f[3][0] == 'N' || f[3][0] == 'S') &&
-                   all_dig(lo, 5u) && lo[5] == '.' && all_dig(lo + 6, 2u) && (f[5][0] == 'E' || f[5][0] == 'W'));
-    H->my_fix = (uint8_t)ok;
-    if (!ok) return 1;
-
-    for (unsigned i = 0u; i < 7u; ++i) H->gps_lat_str[i] = la[i];
-    H->gps_lat_str[7] = f[3][0]; H->gps_lat_str[8] = 0;
-    for (unsigned i = 0u; i < 8u; ++i) H->gps_lon_str[i] = lo[i];
-    H->gps_lon_str[8] = f[5][0]; H->gps_lon_str[9] = 0;
-
-    int32_t lat = (int32_t)((d_val(la[0]) * 10u + d_val(la[1])) * 6000u +
-                  (d_val(la[2]) * 10u + d_val(la[3])) * 100u + d_val(la[5]) * 10u + d_val(la[6]));
-    int32_t lon = (int32_t)((d_val(lo[0]) * 100u + d_val(lo[1]) * 10u + d_val(lo[2])) * 6000u +
-                  (d_val(lo[3]) * 10u + d_val(lo[4])) * 100u + d_val(lo[6]) * 10u + d_val(lo[7]));
-    H->my_lat = (f[3][0] == 'S') ? -lat : lat;
-    H->my_lon = (f[5][0] == 'W') ? -lon : lon;
-
-    unsigned kn10 = tenths_str(f[6]);
-    H->my_knots10 = (uint16_t)(kn10 > 9999u ? 9999u : kn10);
-    H->my_kmh10 = (uint16_t)((H->my_knots10 * 1852u) / 1000u);
-    if (n > 7u && is_dig((uint8_t)f[7][0]))
-        H->my_course = (uint16_t)((tenths_str(f[7]) / 10u) % 360u);
-    H->gps_tick = HUB_TICK;
-    return 1;
+    }
+    if (p[3] == 'R' && p[4] == 'M' && p[5] == 'C' && n >= 7u) {
+        H->gps_seen = 1u;
+        if (f[1][0] == 'A' && apply_gps_pos(f[2], f[3][0], f[4], f[5][0])) {
+            H->my_fix = 1u;
+            unsigned kn10 = tenths_str(f[6]);
+            H->my_knots10 = (uint16_t)(kn10 > 9999u ? 9999u : kn10);
+            H->my_kmh10 = (uint16_t)((H->my_knots10 * 1852u) / 1000u);
+            if (n > 7u && is_dig((uint8_t)f[7][0]))
+                H->my_course = (uint16_t)((tenths_str(f[7]) / 10u) % 360u);
+            H->gps_tick = HUB_TICK;
+        } else if (f[1][0] == 'V') {
+            H->my_fix = 0u;
+        }
+        return 1;
+    }
+    if (p[3] == 'G' && p[4] == 'G' && p[5] == 'A' && n >= 6u) {
+        H->gps_seen = 1u;
+        if (f[5][0] > '0' && apply_gps_pos(f[1], f[2][0], f[3], f[4][0])) {
+            H->my_fix = 1u;
+            H->gps_tick = HUB_TICK;
+        } else if (f[5][0] == '0') {
+            H->my_fix = 0u;
+        }
+        return 1;
+    }
+    return 0;
 }
 #endif
 
 #ifdef HUB_WITH_RING
+static unsigned d_val(uint8_t c) { return is_dig(c) ? (unsigned)(c - '0') : 0u; }
+
 static int same_str(const char *a, const char *b)
 {
     while (*a && *a == *b) { ++a; ++b; }
@@ -702,6 +753,14 @@ static int parse_ax25(const uint8_t *f, unsigned len)
 #endif
 
 #if defined(HUB_WITH_RING) || defined(HUB_WITH_GPS)
+static int flush_nmea(void)
+{
+    if (!H->nmea_len) return 0;
+    H->nmea[H->nmea_len] = 0;
+    H->nmea_len = 0u;
+    return parse_nmea_line(H->nmea);
+}
+
 int hub_poll_ring(void)
 {
     int changed = 0;
@@ -711,43 +770,40 @@ int hub_poll_ring(void)
         uint8_t b = HUB_RING[r];
         r = (r + 1u) & HUB_RING_MASK;
         if (b == 0xC0u) {
-            if (H->frame_len > 1u) {
+            if (H->frame_len > 1u && H->frame_cmd == 0x00u) {
 #ifdef HUB_WITH_RING
-                if (H->frame[0] == 0x00u) {
-                    if (parse_ax25(H->frame + 1u, H->frame_len - 1u)) changed = 1;
-                } else
+                if (parse_ax25(H->frame, H->frame_len - 1u)) changed = 1;
 #endif
-                if (H->frame[0] == 0x10u) {
-                    for (unsigned i = 1u; i < H->frame_len; ++i) {
-                        char c = (char)H->frame[i];
-                        if (c == '$') H->nmea_len = 0u;
-                        if (c == '\r' || c == '\n') {
-                            if (H->nmea_len) {
-                                H->nmea[H->nmea_len] = 0;
-                                if (parse_nmea_rmc(H->nmea)) changed = 1;
-                                H->nmea_len = 0u;
-                            }
-                        } else if (H->nmea_len < HUB_NMEA_MAX - 1u) {
-                            H->nmea[H->nmea_len++] = c;
-                        }
-                    }
-                    if (H->nmea_len) {
-                        H->nmea[H->nmea_len] = 0;
-                        if (parse_nmea_rmc(H->nmea)) changed = 1;
-                        H->nmea_len = 0u;
-                    }
-                }
+            } else if (H->frame_cmd == 0x10u) {
+                if (flush_nmea()) changed = 1;
             }
             H->frame_len = 0u;
+            H->frame_cmd = 0u;
             H->escape = 0u;
-        } else if (H->escape) {
+            continue;
+        }
+        if (H->escape) {
             b = (b == 0xDCu) ? 0xC0u : (b == 0xDDu) ? 0xDBu : b;
             H->escape = 0u;
-            if (H->frame_len < HUB_FRAME_MAX) H->frame[H->frame_len++] = b;
         } else if (b == 0xDBu) {
             H->escape = 1u;
-        } else {
-            if (H->frame_len < HUB_FRAME_MAX) H->frame[H->frame_len++] = b;
+            continue;
+        }
+        if (!H->frame_len) {
+            H->frame_cmd = b;
+            H->frame_len = 1u;
+        } else if (H->frame_cmd == 0x10u) {
+            if (b == '$') H->nmea_len = 0u;
+            if (b == '\r' || b == '\n') {
+                if (flush_nmea()) changed = 1;
+            } else if (H->nmea_len < HUB_NMEA_MAX - 1u) {
+                H->nmea[H->nmea_len++] = (char)b;
+            }
+#ifdef HUB_WITH_RING
+        } else if (H->frame_cmd == 0x00u && H->frame_len <= HUB_FRAME_MAX) {
+            H->frame[H->frame_len - 1u] = b;
+            H->frame_len++;
+#endif
         }
     }
     HUB_RING_READ = (uint16_t)r;

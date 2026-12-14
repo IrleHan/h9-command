@@ -44,6 +44,13 @@ hub_speaker:
     call r4
     {pc, r14-r4} = [sp++]
 
+    .globl hub_internal_spk
+hub_internal_spk:
+    [--sp] = {rets, r14-r4}
+    r4 = 0x01e50820
+    call r4
+    {pc, r14-r4} = [sp++]
+
     .globl hub_wake
 hub_wake:
     [--sp] = {rets, r14-r4}

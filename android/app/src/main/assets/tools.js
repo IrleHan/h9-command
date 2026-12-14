@@ -83,7 +83,8 @@
   let satCache = [];
   let solarCache = null;
   let prefetchStatus = "Idle (cached tiles work 100% offline)";
-  const foxState = { geiger: false, timer: null, compassDeg: 0, peakDb: 0, listeningCompass: false };
+  const foxState = { geiger: false, timer: null, compassDeg: 0, peakDb: 0, listeningCompass: false, hasAbs: false };
+  let foxAudioCtx = null;
 
   const BAND_PLANS = [
     { band: "2m (144-146 MHz)", items: "144.000-144.150 CW/EME | 144.300 USB Call | 144.800 APRS | 145.500 FM Call | 145.600-145.7875 Rptr TX" },
@@ -116,8 +117,10 @@
   const NATO_PHONETIC = "Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel India Juliett Kilo Lima Mike November Oscar Papa Quebec Romeo Sierra Tango Uniform Victor Whiskey X-ray Yankee Zulu".split(" ");
 
   function toGrid(lat, lon, precision = 6) {
-    let adjLon = lon + 180;
-    let adjLat = lat + 90;
+    const cLat = Math.max(-89.9999, Math.min(89.9999, Number(lat) || 0));
+    const cLon = Math.max(-179.9999, Math.min(179.9999, Number(lon) || 0));
+    let adjLon = cLon + 180;
+    let adjLat = cLat + 90;
     const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const a = "abcdefghijklmnopqrstuvwxyz";
     const f1 = Math.floor(adjLon / 20);
@@ -132,8 +135,8 @@
     const ss2 = Math.floor(adjLat * 24);
     let g = `${A[f1] || "A"}${A[f2] || "A"}${s1}${s2}${a[ss1] || "a"}${a[ss2] || "a"}`;
     if (precision >= 8) {
-      const e1 = Math.floor((adjLon * 12 - ss1) * 10);
-      const e2 = Math.floor((adjLat * 24 - ss2) * 10);
+      const e1 = Math.max(0, Math.min(9, Math.floor((adjLon * 12 - ss1) * 10)));
+      const e2 = Math.max(0, Math.min(9, Math.floor((adjLat * 24 - ss2) * 10)));
       g += `${e1}${e2}`;
     }
     return g;
@@ -151,9 +154,17 @@
     if (s.length >= 6) {
       const s0 = u.charCodeAt(4) - 65, s1 = u.charCodeAt(5) - 65;
       if (s0 >= 0 && s0 <= 23 && s1 >= 0 && s1 <= 23) {
-        lon += s0 / 12 + 1 / 24;
-        lat += s1 / 24 + 1 / 48;
-        return { lat, lon };
+        lon += s0 / 12;
+        lat += s1 / 24;
+        if (s.length >= 8) {
+          const e0 = Number(u[6]), e1 = Number(u[7]);
+          if (!isNaN(e0) && !isNaN(e1)) {
+            lon += e0 / 120 + 1 / 240;
+            lat += e1 / 240 + 1 / 480;
+            return { lat, lon };
+          }
+        }
+        return { lat: lat + 1 / 48, lon: lon + 1 / 24 };
       }
     }
     return { lat: lat + 0.5, lon: lon + 1.0 };
@@ -243,12 +254,18 @@
     if (App.state.transport === "OFFLINE") { App.toast("Connect radio or start Demo first"); return; }
     App.stopSpectrumAndScan();
     stopDualWatch();
-    dualWatch.aMhz = Number(App.$("dw-a").value || 145.5);
-    dualWatch.bMhz = Number(App.$("dw-b").value || 433.5);
+    const aMhz = Number(App.$("dw-a").value || 145.5);
+    const bMhz = Number(App.$("dw-b").value || 433.5);
+    if (!Number.isFinite(aMhz) || !Number.isFinite(bMhz) || aMhz < 18 || aMhz > 600 || bMhz < 18 || bMhz > 600) {
+      App.toast("Frequencies must be within 18-600 MHz");
+      return;
+    }
+    dualWatch.aMhz = aMhz;
+    dualWatch.bMhz = bMhz;
     dualWatch.amA = App.$("dw-mod-a").value === "1";
     dualWatch.amB = App.$("dw-mod-b").value === "1";
     dualWatch.sqDb = Number(App.$("dw-sq").value || 58);
-    dualWatch.dwellMs = Number(App.$("dw-dwell").value || 900);
+    dualWatch.dwellMs = Math.max(400, Math.min(5000, Math.round(Number(App.$("dw-dwell").value || 900))));
     dualWatch.running = true;
     dualWatch.leg = 0;
 
@@ -420,8 +437,8 @@
           ${streams.length ? streams.map((s, i) => `
             <div class="list-row">
               <div class="list-row-main">
-                <div class="list-row-title">${s.name}</div>
-                <div class="list-row-sub mono">${s.url}</div>
+                <div class="list-row-title">${App.escHtml(s.name)}</div>
+                <div class="list-row-sub mono">${App.escHtml(s.url)}</div>
               </div>
               <button class="mini-btn primary" data-wr-play="${i}" type="button">PLAY</button>
               <button class="mini-btn danger" data-wr-del="${i}" type="button">&times;</button>
@@ -656,7 +673,7 @@
   }
 
   function renderMorseTool() {
-    const call = App.state.settings.callsign || "TA2TST";
+    const call = App.escHtml(App.state.settings.callsign || "TA2TST");
     toolShell("Morse CW & Q-Codes", "radio", `
       <div class="card">
         <div class="card-head"><span>CW Morse Audio Player</span></div>
@@ -742,8 +759,8 @@
           ${logs.length ? logs.map((q, i) => `
             <div class="list-row">
               <div class="list-row-main">
-                <div class="list-row-title">${q.call} <span class="badge">${q.mode}</span> <span class="mono small">${q.freqMhz}</span></div>
-                <div class="list-row-sub">${q.date} ${q.time}Z · RST ${q.rstS}/${q.rstR} ${q.grid} ${q.note}</div>
+                <div class="list-row-title">${App.escHtml(q.call)} <span class="badge">${App.escHtml(q.mode)}</span> <span class="mono small">${App.escHtml(q.freqMhz)}</span></div>
+                <div class="list-row-sub">${App.escHtml(q.date)} ${App.escHtml(q.time)}Z &middot; RST ${App.escHtml(q.rstS)}/${App.escHtml(q.rstR)} ${App.escHtml(q.grid)} ${App.escHtml(q.note)}</div>
               </div>
               <button class="mini-btn danger" data-qso-del="${i}" type="button">&times;</button>
             </div>
@@ -755,11 +772,14 @@
     App.$("btn-qso-add").onclick = () => {
       const call = (App.$("qso-call").value || "").toUpperCase().trim();
       if (!call) { App.toast("Enter worked callsign"); return; }
+      const nowAdd = new Date();
+      const qDate = nowAdd.toISOString().slice(0, 10).replace(/-/g, "");
+      const qTime = nowAdd.toISOString().slice(11, 16).replace(":", "");
       const rstParts = (App.$("qso-rst").value || "59/59").split("/");
       App.state.qsoLog.unshift({
         call,
-        date: defDate,
-        time: defTime,
+        date: qDate,
+        time: qTime,
         freqMhz: (App.$("qso-freq").value || "145.500").trim(),
         mode: App.$("qso-mode").value,
         rstS: (rstParts[0] || "59").trim(),
@@ -798,7 +818,7 @@
       <div class="card">
         <div class="card-head"><span>APRS Away-Bot (Auto-Reply)</span></div>
         <label class="inline-chk"><input id="chk-away-bot" type="checkbox" ${App.state.settings.awayBot ? "checked" : ""} /> Auto-reply to incoming APRS direct messages</label>
-        <input id="cfg-away-txt" type="text" maxlength="55" value="${App.state.settings.awayText || "Mobil QRT, mesaj alindi 73"}" />
+        <input id="cfg-away-txt" type="text" maxlength="55" value="${App.escHtml(App.state.settings.awayText || "Mobil QRT, mesaj alindi 73")}" />
       </div>
       <div class="card">
         <div class="card-head"><span>Full State Backup / Restore (JSON)</span></div>
@@ -902,8 +922,8 @@
       App.$("rp-list").innerHTML = rows.map((r, i) => `
         <div class="list-row">
           <div class="list-row-main">
-            <div class="list-row-title">${r.call} <span class="badge">${r.tone} Hz</span></div>
-            <div class="list-row-sub mono">${r.rxMhz.toFixed(3)} (${r.shift || "-0.600"}) &middot; ${r.city}${r.km < 9999 ? ` · ${r.km.toFixed(1)}km ${r.brg}` : ""}</div>
+            <div class="list-row-title">${App.escHtml(r.call)} <span class="badge">${App.escHtml(r.tone)} Hz</span></div>
+            <div class="list-row-sub mono">${r.rxMhz.toFixed(3)} (${App.escHtml(r.shift || "-0.600")}) &middot; ${App.escHtml(r.city)}${r.km < 9999 ? ` &middot; ${r.km.toFixed(1)}km ${r.brg}` : ""}</div>
           </div>
           <button class="mini-btn primary" data-rp-tune="${r.rxMhz}" type="button">TUNE</button>
           <button class="mini-btn accent" data-rp-save="${i}" type="button">SAVE</button>
@@ -1024,6 +1044,10 @@
   function stopFoxGeiger() {
     foxState.geiger = false;
     if (foxState.timer) { clearTimeout(foxState.timer); foxState.timer = null; }
+    if (foxAudioCtx) {
+      try { foxAudioCtx.close().catch(() => {}); } catch (_) {}
+      foxAudioCtx = null;
+    }
   }
 
   function tickFoxGeiger() {
@@ -1031,14 +1055,17 @@
     const db = App.state.radio.rssiDb || 35;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) {
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.frequency.value = 500 + Math.max(0, db - 30) * 14;
-      gain.gain.value = 0.25;
-      osc.connect(gain); gain.connect(ctx.destination);
-      osc.start(); osc.stop(ctx.currentTime + 0.025);
-      setTimeout(() => ctx.close().catch(() => {}), 60);
+      try {
+        if (!foxAudioCtx || foxAudioCtx.state === "closed") foxAudioCtx = new AudioCtx();
+        if (foxAudioCtx.state === "suspended") foxAudioCtx.resume().catch(() => {});
+        const osc = foxAudioCtx.createOscillator();
+        const gain = foxAudioCtx.createGain();
+        const nowT = foxAudioCtx.currentTime;
+        osc.frequency.value = 500 + Math.max(0, db - 30) * 14;
+        gain.gain.value = 0.25;
+        osc.connect(gain); gain.connect(foxAudioCtx.destination);
+        osc.start(nowT); osc.stop(nowT + 0.025);
+      } catch (_) {}
     }
     const interval = Math.max(85, Math.round(950 - Math.max(0, db - 35) * 12));
     foxState.timer = setTimeout(tickFoxGeiger, interval);
@@ -1047,14 +1074,18 @@
   function renderFoxhuntTool() {
     if (!foxState.listeningCompass && window.DeviceOrientationEvent) {
       foxState.listeningCompass = true;
-      window.addEventListener("deviceorientation", (e) => {
+      const onCompass = (e, isAbs) => {
+        if (!isAbs && foxState.hasAbs) return;
+        if (isAbs && (e.alpha != null || e.webkitCompassHeading != null)) foxState.hasAbs = true;
         const hdg = e.webkitCompassHeading != null ? e.webkitCompassHeading : (e.alpha != null ? (360 - e.alpha) % 360 : null);
         if (hdg != null) {
-          foxState.compassDeg = Math.round(hdg);
+          foxState.compassDeg = Math.round((hdg + 360) % 360);
           const el = App.$("fox-hdg");
           if (el && document.activeElement !== el) el.value = String(foxState.compassDeg);
         }
-      });
+      };
+      window.addEventListener("deviceorientationabsolute", (e) => onCompass(e, true));
+      window.addEventListener("deviceorientation", (e) => onCompass(e, Boolean(e.absolute)));
     }
     const db = App.state.radio.rssiDb || 35;
     if (db > foxState.peakDb) foxState.peakDb = db;
@@ -1224,9 +1255,15 @@
     };
   }
 
+  function onLeaveTool() {
+    activeTool = "";
+    stopCw();
+    window.H9Pro && window.H9Pro.stopMedia && window.H9Pro.stopMedia();
+  }
+
   function openTool(id) {
     closeDrawer();
-    stopCw();
+    onLeaveTool();
     activeTool = id;
     App.switchTab("tool");
     switch (id) {
@@ -1252,6 +1289,9 @@
   window.H9Tools = {
     toolShell,
     stopCw,
+    stopDualWatch,
+    stopFoxGeiger,
+    onLeaveTool,
     getActiveTool: () => activeTool,
     getSatellites: () => satCache,
     getRepeaters: () => [...(App ? (App.state.customRepeaters || []) : []), ...TR_REPEATERS],

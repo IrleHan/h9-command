@@ -33,15 +33,24 @@ class AprsIsClientTest {
     @Test
     fun filterLoginReadOnlyAndVerified() {
         val ro = AprsIsClient.buildFilterLogin("", "", 39.9208, 32.8541, 50)
-        assertEquals("user N0CALL pass -1 vers H9Command 1.0.4 filter r/39.921/32.854/50", ro)
+        assertEquals("user N0CALL pass -1 vers H9Command 1.3.3 filter r/39.921/32.854/50", ro)
 
         val auth = AprsIsClient.buildFilterLogin("ta2tst-7", "12345", 39.9208, 32.8541, 2500)
-        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.0.4 filter r/39.921/32.854/2500 g/TA2TST*", auth)
+        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.3.3 filter r/39.921/32.854/2500 g/TA2TST*", auth)
 
         val world = AprsIsClient.buildFilterLogin("TA2TST-7", "12345", 39.9208, 32.8541, 0)
-        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.0.4 filter t/pmw g/TA2TST*", world)
+        assertEquals("user TA2TST-7 pass 12345 vers H9Command 1.3.3 filter t/pmw g/TA2TST*", world)
 
         val minRadius = AprsIsClient.buildFilterLogin("", "", 39.9208, 32.8541, 2)
-        assertEquals("user N0CALL pass -1 vers H9Command 1.0.4 filter r/39.921/32.854/10", minRadius)
+        assertEquals("user N0CALL pass -1 vers H9Command 1.3.3 filter r/39.921/32.854/10", minRadius)
+    }
+
+    @Test
+    fun crlfSanitizationPreventsStreamInjection() {
+        val direct = AprsIsClient.buildDirectPacket("ta2tst-7\r\n", "!3955.25N/03251.25E>Hi\r\nFAKE>APRS:evil")
+        assertEquals("TA2TST-7>APH901,TCPIP*:!3955.25N/03251.25E>HiFAKE>APRS:evil", direct)
+
+        val igate = AprsIsClient.buildIGatePacket("TB2KIL-9>APH901,WIDE1-1:!3954.00N/03250.00E>Ok\r\n", "ta2tst-7\n")
+        assertEquals("TB2KIL-9>APH901,WIDE1-1,qAR,TA2TST-7:!3954.00N/03250.00E>Ok", igate)
     }
 }

@@ -1,4 +1,4 @@
-/* Pinned TD-H9 v1.0.38 / v0.1.10-rc.11 stock RF, audio, PTT, BLE, and USB KISS wrappers.
+/* Pinned TD-H9 v1.0.38 / v0.1.10-rc.11 stock RF, audio, PTT, BLE wrappers.
  * Preserves {rets, r14-r4} around every call. */
     .section .text,"ax",@progbits
 
@@ -93,23 +93,6 @@ pl_ble_cccd:
     call r4
     {pc, r14-r4} = [sp++]
 
-    .globl pl_usb_write
-pl_usb_write:
-    [--sp] = {rets, r14-r4}
-    r2 = r1
-    r1 = r0
-    r0 = 0
-    r4 = 0x01e5ee0c
-    call r4
-    {pc, r14-r4} = [sp++]
-
-    .globl pl_usb_kiss_mode
-pl_usb_kiss_mode:
-    [--sp] = {rets, r14-r4}
-    r4 = 0x01EA5618
-    call r4
-    {pc, r14-r4} = [sp++]
-
     .globl pl_lock
 pl_lock:
     [--sp] = {rets, r14-r4}
@@ -121,5 +104,19 @@ pl_lock:
 pl_unlock:
     [--sp] = {rets, r14-r4}
     r4 = 0x02001650
+    call r4
+    {pc, r14-r4} = [sp++]
+
+    .globl pl_bt_int_mic
+pl_bt_int_mic:
+    [--sp] = {rets, r14-r4}
+    r4 = 0x01e50804
+    call r4
+    {pc, r14-r4} = [sp++]
+
+    .globl pl_part_read
+pl_part_read:
+    [--sp] = {rets, r14-r4}
+    r4 = 0x01e52cb2
     call r4
     {pc, r14-r4} = [sp++]

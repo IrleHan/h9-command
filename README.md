@@ -1,8 +1,8 @@
 # H9 Command — Tidradio TD-H9 Android Controller & Custom Radio Suite
 
-> **Status: Experimental / Alpha** — Android APK unit tests, offline Demo Simulator, APRS-IS client, and firmware module bundle builds are verified. Live RF/USB/BLE hardware testing on physical TD-H9 units is ongoing — please verify on low power in a dummy load or authorized band and report feedback via Issues.
+> **Status: Experimental / Alpha (`v1.5.1`)** — Live hardware-verified Silent-Radio BLE RX voice audio (`PC6 + PA0=0 + PA3=0`), repeater split-offset + CTCSS/DCS PTT TX, and radio memory read (`CH 1..199`) on physical Tidradio TD-H9 units alongside offline Demo Simulator, APRS-IS client, Android APK unit tests (**28/28**), and firmware module-loader tests (**21/21**). Please verify on low power in a dummy load or authorized band and report feedback via Issues.
 
-**H9 Command** turns your **Tidradio TD-H9** (running H9 Toolbox firmware `v0.1.10-rc.10+`) into an Android-controlled VHF/UHF transceiver head over **USB-C OTG** or **Bluetooth LE**, alongside standalone custom `.h9mod` tools directly on the radio.
+**H9 Command** turns your **Tidradio TD-H9** (running H9 Toolbox firmware `v0.1.10-rc.10+`) into an Android-controlled VHF/UHF transceiver head over **Bluetooth LE (BLE GATT KISS)**, alongside standalone custom `.h9mod` tools directly on the radio. *(PC flashing of `.h9mod` modules continues to use USB-C via `tools/h9_usb_modules.py`.)*
 
 ---
 
@@ -10,30 +10,30 @@
 
 | Folder | Contents |
 |---|---|
-| [`android/`](android/) | Native Kotlin + WebView Android app (`H9 Command v1.3.2`, minSdk 26 / targetSdk 34) |
-| [`radio-modules/`](radio-modules/) | C & Pi32v2 assembly sources for `PHONE LINK`, `BAND SCOPE`, `SMART SCAN`, `FREQ CATCH`, and `APRS Hub` |
+| [`android/`](android/) | Native Kotlin + WebView Android app (`H9 Command v1.5.1`, minSdk 26 / targetSdk 34) |
+| [`radio-modules/`](radio-modules/) | C & Pi32v2 assembly sources for `VFO EDIT`, `PHONE LINK`, `BAND SCOPE`, `SMART SCAN`, `FREQ CATCH`, and `APRS Hub` |
 | [`tools/`](tools/) | Standalone cross-platform USB-C `.h9mod` flasher (`h9_usb_modules.py`) + unit tests |
-| [`releases/`](releases/) | Prebuilt APK, 8 ready-to-flash `.h9mod` files, and `SHA256SUMS.txt` |
-| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | `H9LINK` over KISS binary protocol & BLE/USB transport reference |
+| [`releases/`](releases/) | Prebuilt APK (`v1.5.1`), ready-to-flash `.h9mod` files, and `SHA256SUMS.txt` |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | `H9LINK` over KISS binary protocol & BLE GATT transport reference |
 
 ---
 
 ## Android App Features (`H9 Command`)
 
-- **Dual Transports + Demo + APRS-IS Internet:**
-  - **USB-C OTG (`115200 8N1` CDC)** and **Bluetooth LE GATT KISS**
+- **BLE GATT Transport + Demo + APRS-IS Internet:**
+  - **Bluetooth LE GATT KISS (`00000001-ba2a-46c9-ae49-01b0961f68bb`)** with USB-C charging immunity (radio USB-C remains free for power/PC `.h9mod` flashing without hijacking BLE)
   - **Live Demo Simulator:** Test Map, Spectrum/Waterfall, Close Call, and interactive APRS Chat without the radio connected
   - **Live `aprs.fi` (APRS-IS) RX Feed:** Stream real nearby stations (`10–2500 km` or `ALL WORLD` filter) straight from `euro.aprs2.net:14580` (works read-only even without a passcode)
   - **Live ISS (ARISS) Tracker:** Real-time International Space Station telemetry, 90-minute orbital ground track, RF horizon footprint, live Azimuth/Elevation/Slant Range look angles, and 1-tap `145.825` APRS / `145.800` Voice tuning
   - **5 Main Tabs + `☰` Ham Pro Side Drawer (20+ Tools):**
   1. **`MAP` (Local `aprs.fi` + ISS + Grayline):** Bundled offline-first Leaflet 1.9.4 with local disk PNG tile cache (`Dark` / `OSM` / `Topo` / `Sat`), live station markers & tracks, **ISS + AMSAT** orbital ground tracks, Solar Grayline Terminator overlay, Foxhunt RDF triangulation rays, distance/bearing, station sheet, long-press to send custom APRS map pin.
   2. **`SPECTRUM`:** Real-time Spectrum Analyzer + Peak Hold + scrolling Color Waterfall (`Turbo` / `Viridis` / `Thermal`), custom start/end MHz range, interactive tap/drag crosshair frequency cursor, band presets.
-  3. **`RADIO`:** `18–600 MHz` VFO + numeric keypad, `FM/AM`, `SPK MON/MUTE`, animated S-meter (`S0..S9+40 / dBm`), live CTCSS/DCS decoder, Near-Field **Close Call**, band-locked **Hold-to-PTT**, unlimited Memory Channels.
+  3. **`RADIO` (`VFO | CHANNEL`):** `18–600 MHz` VFO + numeric keypad, `FM/AM`, `SPK MON/MUTE`, Repeater Split-Offset presets & custom TX MHz, 50 CTCSS + 208 DCS (Normal/Inverted) RX/TX tones, `WIDE/NARROW` & `LOW/MID/HIGH` RF config, TD-H9 Memory Bank Sync (`CH 1..199`) + unlimited App Saved channels, animated S-meter (`S0..S9+40 / dBm`), live CTCSS/DCS decoder, Near-Field **Close Call**, band-locked **Hold-to-PTT**, and **Bidirectional Silent-Radio Phone Voice Audio** (8 kHz IMA-ADPCM RX+TX over BLE with radio speaker muted + live `BK4819 MIC` TX modulation meter).
   4. **`APRS`:** Dedicated **Phone / Radio GPS Source Menu** (`AUTO` / `PHONE` / `RADIO` / `NO GPS`), quick Check-In / SOS templates, 3-way TX route (**`RF`** | **`aprs.fi`** | **`RF + aprs.fi`**), Auto-IGate, Auto-Reply Away Bot, TTS voice announcements, Saved QTH presets, deletable WhatsApp-style chat & packet history.
   5. **`SCAN`:** Multi-pass auto-floor Smart Activity Scanner with **FM / AM** selection, CTCSS/DCS tone scan toggle, ranked hits & unlimited Skip List.
   6. **`☰` Side Drawer Pro Suite:** **SSTV Studio** (Robot 36 / Martin M1 TX + Quadrature I/Q DSP RX + WAV/Loopback), **AR Sky-View** (camera + absolute compass Euler HUD + azimuth trim & `HOLD`), **0–4 kHz Audio Waterfall & Memo Recorder**, **DTMF Encoder/Goertzel Decoder & 1750 Hz Burst**, **24h Band Watch + Antenna A/B Benchmark + RFI Profiler**, **AMSAT Satellite Passes + Doppler**, **Foxhunt RDF + Geiger**, **Repeaters Guide (TR + Custom)**, **NOAA Solar Weather**, **Offline Map Prefetcher + GPX/CSV Export**, **Dual-Watch + RSSI Timeline**, **Quick Channel Packs**, **WebSDR / Internet Radio**, **Maidenhead Grid**, **Morse CW (+ STOP)**, **RF Calc/Band Plan**, **QSO Logbook + ADIF**, and **JSON Backup/Restore**.
 
-> **Audio Note:** The TD-H9 USB-C port exposes USB CDC Serial data only (not USB Audio). Frequency, modulation, spectrum, APRS, GPS, scanning, and PTT triggers flow over USB-C/BLE `H9LINK`, while voice audio uses the radio's own speaker/mic (or Bluetooth audio pairing).
+> **Audio Note (`v1.5.1`):** You can keep the radio completely silent (`PA3=0`) and stream bidirectional **8 kHz 4-bit IMA-ADPCM voice RX & TX audio** directly to and from the Android phone over **Bluetooth LE `H9LINK`** (`Phone Voice Audio` in the `RADIO` tab, hardware-verified `PC6 + PA0=0` routing with RX gain `0..14`), or leave `PHONE AUDIO` off to use the radio's own speaker/mic. During TX, `H9 Command` displays live hardware `BK4819 MIC` modulation (`reg 0x64`) alongside the phone mic level. TD-H9 USB-C is reserved strictly for PC `.h9mod` firmware/module management and battery charging.
 
 ---
 
@@ -41,20 +41,21 @@
 
 | Module | Menu Name | Size | Purpose |
 |---|---|---|---|
-| `phone_link.h9mod` | `PHONE LINK` | 5,712 B | Live USB-C / BLE transceiver bridge for `H9 Command` |
-| `band_scope.h9mod` | `BAND SCOPE` | 4,181 B | On-radio fast RSSI spectrum scanner & peak listener |
-| `smart_scan.h9mod` | `SMART SCAN` | 6,012 B | On-radio auto-floor activity scanner & hit tracker |
-| `freq_catch.h9mod` | `FREQ CATCH` | 5,591 B | On-radio near-field frequency counter & CTCSS/DCS decoder |
-| `aprs*.h9mod` | `APRS` (+`.APRS RAD/TX/CFG`) | 4 modules | Popup-free English APRS Hub with compass radar, QTH presets & chat |
+| `phone_link.h9mod` | `PHONE LINK` | 7,915 B (`7,858 B` body) | Live BLE KISS transceiver, RF repeater/tone control, CH sync & 8 kHz IMA-ADPCM voice bridge |
+| `vfo_edit.h9mod` | `VFO EDIT` | 3,739 B (`3,682 B` body) | On-radio direct VFO frequency & `FM/AM` modulation editor |
+| `band_scope.h9mod` | `BAND SCOPE` | 4,297 B | On-radio fast RSSI spectrum scanner & peak listener |
+| `smart_scan.h9mod` | `SMART SCAN` | 6,104 B | On-radio auto-floor activity scanner & hit tracker |
+| `freq_catch.h9mod` | `FREQ CATCH` | 5,679 B | On-radio near-field frequency counter & CTCSS/DCS decoder |
+| `aprs*.h9mod` | `APRS` (+`.APRS RAD/TX/CFG`) | 4 modules (`6,976 / 5,186 / 7,084 / 6,903 B`) | Popup-free English APRS Hub (`PA6` main PTT, multi-NMEA stream, compass radar, QTH & chat) |
 
 ---
 
 ## Quick Start
 
 ### 1. Install Android App
-Download [`releases/h9-command-v1.3.2-debug.apk`](releases/h9-command-v1.3.2-debug.apk) on your phone and install, or via ADB:
+Download [`releases/h9-command-v1.5.1-debug.apk`](releases/h9-command-v1.5.1-debug.apk) on your phone and install, or via ADB:
 ```bash
-adb install -r releases/h9-command-v1.3.2-debug.apk
+adb install -r releases/h9-command-v1.5.1-debug.apk
 ```
 To try immediately without hardware: tap **`OFFLINE` -> `Start Live Demo Simulator`**, **`Live aprs.fi RX Feed`**, or **`Track ISS Live`**.
 
@@ -94,9 +95,9 @@ python radio-modules/phone_link/build_phone_link.py
 
 ## Hızlı Türkçe Başlangıç
 
-1. Telefonunuza `releases/h9-command-v1.3.2-debug.apk` dosyasını kurun.
+1. Telefonunuza `releases/h9-command-v1.5.1-debug.apk` dosyasını kurun.
 2. Telsiz yanınızda değilken denemek için uygulamada **`OFFLINE` -> `Start Live Demo Simulator`** veya **`Live aprs.fi RX Feed`** seçeneğine dokunun.
-3. Telsize modül yüklemek için TD-H9'u USB-C ile PC'ye bağlayıp `python tools/h9_usb_modules.py install releases/phone_link.h9mod` komutunu çalıştırın; ardından telsizde `Tools -> PHONE LINK` menüsünü açıp telefonla Type-C OTG veya Bluetooth LE üzerinden bağlanın.
+3. Telsize modül yüklemek için TD-H9'u USB-C ile PC'ye bağlayıp `python tools/h9_usb_modules.py install releases/phone_link.h9mod` komutunu çalıştırın; ardından telsizde `Tools -> PHONE LINK` menüsünü açıp telefonla Bluetooth LE üzerinden bağlanın.
 
 ---
 

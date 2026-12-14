@@ -29,17 +29,38 @@ object KissCodec {
     const val CMD_CATCH_START = 0x06
     const val CMD_SET_AUDIO = 0x07
     const val CMD_VOICE_PTT = 0x08
+    const val CMD_AUDIO_CFG = 0x09
+    const val CMD_AUDIO_TX = 0x0A
+    const val CMD_RF_CFG = 0x0B
+    const val CMD_CH_READ = 0x0C
 
     const val RSP_STATUS = 0x81
     const val RSP_SPEC_CHUNK = 0x83
     const val RSP_GPS_NMEA = 0x85
     const val RSP_CATCH_HIT = 0x86
     const val RSP_TX_ACK = 0x88
+    const val RSP_AUDIO_RX = 0x89
+    const val RSP_AUDIO_STAT = 0x8A
+    const val RSP_CH_DATA = 0x8C
 
     const val MIN_RX_10HZ = 1_800_000L
     const val MAX_RX_10HZ = 60_000_000L
 
     data class GpsFix(val lat: Double, val lon: Double, val valid: Boolean, val sats: Int = 0)
+
+    data class RadioChannel(
+        val number: Int,
+        val name: String,
+        val rxFreq10: Long,
+        val txFreq10: Long,
+        val rxToneRaw: Int,
+        val txToneRaw: Int,
+        val rxToneLabel: String,
+        val txToneLabel: String,
+        val am: Boolean,
+        val narrow: Boolean,
+        val power: Int
+    )
 
     data class AprsPacket(
         val src: String,
@@ -96,7 +117,29 @@ object KissCodec {
 
         data class TxAckEvent(val ok: Boolean, val code: Int) : H9Event()
 
+        data class AudioRxEvent(
+            val seq: Int,
+            val stepIndex: Int,
+            val predictor: Int,
+            val rawFrame: ByteArray
+        ) : H9Event()
+
+        data class AudioStatEvent(
+            val flags: Int,
+            val adcErr: Int,
+            val adcMask: Int,
+            val peakPct: Int,
+            val bkMicLevel: Int
+        ) : H9Event() {
+            val enabled: Boolean get() = (flags and 1) != 0
+            val adcActive: Boolean get() = (flags and 2) != 0
+            val txDacActive: Boolean get() = (flags and 4) != 0
+            val squelchOpen: Boolean get() = (flags and 8) != 0
+        }
+
         data class AprsFrameEvent(val rawAx25: ByteArray, val packet: AprsPacket?) : H9Event()
+
+        data class ChannelDataEvent(val channel: RadioChannel) : H9Event()
 
         data class UnknownEvent(val command: Int, val payload: ByteArray) : H9Event()
     }
@@ -236,6 +279,139 @@ object KissCodec {
         it.putInt(freq10.toInt())
     }
 
+    fun sanitizeAdcMask(adcMask: Int): Int = 0
+
+    fun cmdAudioCfg(
+        enable: Boolean,
+        squelchDb: Int,
+        adcMask: Int,
+        rxGain: Int,
+        txVol: Int,
+        bleChunk: Int
+    ): ByteArray = hlCommand(CMD_AUDIO_CFG, 6) {
+        it.put(if (enable) 1 else 0)
+        it.put(squelchDb.coerceIn(0, 255).toByte())
+        it.put(sanitizeAdcMask(adcMask).toByte())
+        it.put(rxGain.coerceIn(0, 14).toByte())
+        it.put(txVol.coerceIn(0, 30).toByte())
+        it.put(bleChunk.coerceIn(20, 180).toByte())
+    }
+
+    fun cmdAudioTx(adpcmFrame: ByteArray): ByteArray = hlCommand(CMD_AUDIO_TX, adpcmFrame.size) {
+        it.put(adpcmFrame)
+    }
+
+    fun cmdRfCfg(
+        txFreq10: Long,
+        rxToneRaw: Int,
+        txToneRaw: Int,
+        narrow: Boolean,
+        power: Int
+    ): ByteArray = hlCommand(CMD_RF_CFG, 10) {
+        val tx = if (txFreq10 <= 0L) 0L else clampRx(txFreq10)
+        it.putInt(tx.toInt())
+        it.putShort((rxToneRaw and 0xFFFF).toShort())
+        it.putShort((txToneRaw and 0xFFFF).toShort())
+        it.put(if (narrow) 1 else 0)
+        it.put(power.coerceIn(0, 2).toByte())
+    }
+
+    fun cmdChRead(startCh: Int, count: Int): ByteArray = hlCommand(CMD_CH_READ, 2) {
+        it.put(startCh.coerceIn(1, 199).toByte())
+        it.put(count.coerceIn(1, 8).toByte())
+    }
+
+    fun decodeBcdFreq10(buf: ByteArray, off: Int): Long {
+        if (off < 0 || off + 4 > buf.size) return -1L
+        var v = 0L
+        var p = 1L
+        for (i in 0 until 4) {
+            val b = buf[off + i].toInt() and 0xFF
+            val lo = b and 0x0F
+            val hi = (b ushr 4) and 0x0F
+            if (lo > 9 || hi > 9) return -1L
+            v += (lo + 10 * hi) * p
+            p *= 100L
+        }
+        return v
+    }
+
+    fun encodeBcdFreq10(freq10: Long): ByteArray {
+        var v = freq10.coerceAtLeast(0L)
+        val out = ByteArray(4)
+        for (i in 0 until 4) {
+            val pair = (v % 100L).toInt()
+            out[i] = ((pair % 10) or ((pair / 10) shl 4)).toByte()
+            v /= 100L
+        }
+        return out
+    }
+
+    fun formatBcdTone(toneRaw: Int): String {
+        val t = toneRaw and 0xFFFF
+        if (t == 0xFFFF || t == 0x0000) return "OFF"
+        if ((t and 0x8000) != 0) {
+            val inv = if ((t and 0x4000) != 0) 'I' else 'N'
+            val d1 = (t shr 8) and 7
+            val d2 = (t shr 4) and 7
+            val d3 = t and 7
+            return "D$d1$d2$d3$inv"
+        }
+        val n3 = (t shr 12) and 0x0F
+        val n2 = (t shr 8) and 0x0F
+        val n1 = (t shr 4) and 0x0F
+        val n0 = t and 0x0F
+        if (n3 > 9 || n2 > 9 || n1 > 9 || n0 > 9) return "OFF"
+        val tenths = n3 * 1000 + n2 * 100 + n1 * 10 + n0
+        if (tenths == 0) return "OFF"
+        return String.format(Locale.US, "%.1f Hz", tenths / 10.0)
+    }
+
+    fun ctcssTenthsToBcd(tenths: Int): Int {
+        val t = tenths.coerceIn(0, 9999)
+        val n3 = (t / 1000) % 10
+        val n2 = (t / 100) % 10
+        val n1 = (t / 10) % 10
+        val n0 = t % 10
+        return (n3 shl 12) or (n2 shl 8) or (n1 shl 4) or n0
+    }
+
+    fun decodeRadioChannel(rec: ByteArray, off: Int = 0): RadioChannel? {
+        if (off < 0 || off + 25 > rec.size) return null
+        val number = rec[off].toInt() and 0xFF
+        if (number !in 1..199) return null
+        val rxFreq10 = decodeBcdFreq10(rec, off + 1)
+        if (rxFreq10 < MIN_RX_10HZ || rxFreq10 > MAX_RX_10HZ) return null
+        val rawTx = decodeBcdFreq10(rec, off + 5)
+        val txFreq10 = if (rawTx in MIN_RX_10HZ..MAX_RX_10HZ) rawTx else rxFreq10
+        val rxToneRaw = (rec[off + 9].toInt() and 0xFF) or ((rec[off + 10].toInt() and 0xFF) shl 8)
+        val txToneRaw = (rec[off + 11].toInt() and 0xFF) or ((rec[off + 12].toInt() and 0xFF) shl 8)
+        val flags14 = rec[off + 15].toInt() and 0xFF
+        val flags15 = rec[off + 16].toInt() and 0xFF
+        val narrow = ((flags14 shr 3) and 1) != 0
+        val power = ((flags14 shr 4) and 3).coerceIn(0, 2)
+        val am = (flags15 and 1) != 0
+        val sb = StringBuilder(8)
+        for (i in 0 until 8) {
+            val c = rec[off + 17 + i].toInt() and 0xFF
+            sb.append(if (c in 0x20..0x7E) c.toChar() else ' ')
+        }
+        val cleanName = sb.toString().trim().ifEmpty { "CH $number" }
+        return RadioChannel(
+            number = number,
+            name = cleanName,
+            rxFreq10 = rxFreq10,
+            txFreq10 = txFreq10,
+            rxToneRaw = rxToneRaw,
+            txToneRaw = txToneRaw,
+            rxToneLabel = formatBcdTone(rxToneRaw),
+            txToneLabel = formatBcdTone(txToneRaw),
+            am = am,
+            narrow = narrow,
+            power = power
+        )
+    }
+
     fun formatTone(toneRaw: Int): String {
         val t = toneRaw and 0xFFFF
         if (t == 0xFFFF) return "NONE"
@@ -297,6 +473,28 @@ object KissCodec {
                     val ok = bb.get().toInt() != 0
                     val code = bb.get().toInt() and 0xFF
                     return H9Event.TxAckEvent(ok, code)
+                }
+                RSP_AUDIO_RX -> if (bb.remaining() > 4) {
+                    val raw = ByteArray(bb.remaining())
+                    bb.get(raw)
+                    val seq = raw[0].toInt() and 0xFF
+                    val idx = raw[1].toInt() and 0xFF
+                    val pred = (((raw[3].toInt() and 0xFF) shl 8) or (raw[2].toInt() and 0xFF)).toShort().toInt()
+                    return H9Event.AudioRxEvent(seq, idx, pred, raw)
+                }
+                RSP_AUDIO_STAT -> if (bb.remaining() >= 6) {
+                    val flags = bb.get().toInt() and 0xFF
+                    val adcErr = bb.get().toInt() and 0xFF
+                    val adcMask = bb.get().toInt() and 0xFF
+                    val peakPct = bb.get().toInt() and 0xFF
+                    val bkMic = bb.short.toInt() and 0xFFFF
+                    return H9Event.AudioStatEvent(flags, adcErr, adcMask, peakPct, bkMic)
+                }
+                RSP_CH_DATA -> if (bb.remaining() >= 25) {
+                    val rec = ByteArray(25)
+                    bb.get(rec)
+                    val ch = decodeRadioChannel(rec)
+                    if (ch != null) return H9Event.ChannelDataEvent(ch)
                 }
             }
         }

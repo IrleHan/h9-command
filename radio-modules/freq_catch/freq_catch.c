@@ -12,12 +12,17 @@ void catch_write_reg(unsigned reg, unsigned value);
 void catch_retune(void);
 void catch_filter(unsigned frequency);
 void catch_internal_spk(unsigned enabled);
+void catch_speaker(unsigned on);
+void catch_wake(void);
+#define catch_refresh() ((void (*)(unsigned))0x01E58E3Eu)(0u)
 
-#define CATCH_TICK     (*(const volatile uint32_t *)0x1D8B0u)
-#define CATCH_MOD      (*(volatile uint8_t *)(0x11AD0u + 37u))
-#define CATCH_FREQ     (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
-#define CATCH_BAND     (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
-#define CATCH_BT_SPK   (*(const volatile uint8_t *)(0xC0F0u + 204u))
+#define CATCH_TICK      (*(const volatile uint32_t *)0x1D8B0u)
+#define CATCH_MOD       (*(volatile uint8_t *)(0x11AD0u + 37u))
+#define CATCH_FREQ      (*(volatile uint32_t *)(0x11AD0u + 0x1BCu))
+#define CATCH_BAND      (*(volatile uint8_t *)(0x11AD0u + 0x10CDu))
+#define CATCH_RF_ASLEEP (*(const volatile uint8_t *)0x11B01u)
+#define CATCH_SPK_STATE (*(const volatile uint8_t *)0x11B4Du)
+#define CATCH_BT_SPK    (*(const volatile uint8_t *)(0xC0F0u + 204u))
 #define CATCH_GPIO_OUT (*(volatile uint32_t *)0x1E5000u)
 #define CATCH_GPIO_DIR (*(volatile uint32_t *)0x1E5008u)
 
@@ -89,6 +94,7 @@ struct saved_radio {
     uint8_t mod;
     uint8_t band;
     uint8_t bt_spk;
+    uint8_t spk;
 };
 
 struct catch_entry {
@@ -128,10 +134,12 @@ static void set_audio(unsigned on)
         catch_write_reg(0x30u, 0xBFF5u);
         CATCH_GPIO_DIR &= ~8u;
         CATCH_GPIO_OUT |= 8u;
+        catch_speaker(1u);
         catch_internal_spk(1u);
     } else {
         catch_write_reg(0x30u, 0xBDF5u);
         CATCH_GPIO_OUT &= ~8u;
+        catch_speaker(0u);
         catch_internal_spk(0u);
     }
 }
@@ -140,6 +148,7 @@ static void tune_stock(uint32_t freq, unsigned am_mode)
 {
     if (freq < MIN_RX) freq = MIN_RX;
     if (freq > MAX_RX) freq = MAX_RX;
+    if (CATCH_RF_ASLEEP) catch_wake();
     CATCH_MOD = (uint8_t)(am_mode ? 1u : 0u);
     CATCH_FREQ = freq;
     CATCH_BAND = (uint8_t)(freq > 29999999u);
@@ -163,6 +172,7 @@ static void capture_radio(struct saved_radio *s)
     s->mod = CATCH_MOD;
     s->band = CATCH_BAND;
     s->bt_spk = CATCH_BT_SPK;
+    s->spk = CATCH_SPK_STATE & 1u;
     s->gpio_out = CATCH_GPIO_OUT & 8u;
     s->gpio_dir = CATCH_GPIO_DIR & 8u;
     for (unsigned i = 0u; i < sizeof preserved_regs; ++i)
@@ -177,11 +187,13 @@ static void restore_radio(const struct saved_radio *s)
     CATCH_MOD = s->mod;
     CATCH_FREQ = s->frequency;
     CATCH_BAND = s->band;
+    catch_refresh();
     catch_retune();
     catch_filter(s->frequency);
     for (unsigned i = 0u; i < sizeof preserved_regs; ++i)
         catch_write_reg(preserved_regs[i], s->regs[i]);
     catch_internal_spk(s->bt_spk);
+    catch_speaker(s->spk);
     CATCH_GPIO_OUT = (CATCH_GPIO_OUT & ~8u) | s->gpio_out;
     CATCH_GPIO_DIR = (CATCH_GPIO_DIR & ~8u) | s->gpio_dir;
 }
@@ -257,6 +269,7 @@ static uint32_t snap_freq(uint32_t freq, unsigned snap_idx)
 
 static void start_counter(struct catch_state *st)
 {
+    if (CATCH_RF_ASLEEP) catch_wake();
     set_audio(0u);
     st->locked = 0u;
     st->tone = TONE_NONE;
