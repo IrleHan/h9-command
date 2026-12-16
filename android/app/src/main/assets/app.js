@@ -20,6 +20,10 @@
       sym: "/>",
       path: "WIDE1-1",
       aprsFreq10: 14480000,
+      txRegion: "r1",
+      volPtt: false,
+      theme: "dark",
+      lang: "en",
       txRoute: "RF", // RF | NET | BOTH
       aprsIsHost: "euro.aprs2.net",
       aprsIsPort: 14580,
@@ -36,6 +40,10 @@
       audioMask: 0,
       audioRxGain: 4,
       audioTxVol: 24,
+      lastBleAddress: "",
+      lastBleName: "",
+      autoReconnect: false,
+      rfCfgOpen: true,
     },
     rfCfg: {
       offsetMode: "0", // "0", "-60000", ..., "custom"
@@ -48,6 +56,9 @@
     radioUiMode: "vfo", // "vfo" | "ch"
     channelBank: "radio", // "radio" | "app"
     activeChannelKey: "", // e.g. "radio:2" or "app:0"
+    chQuery: "",
+    revActive: false,
+    revSaved: null,
     radioChannels: [],
     chSync: { running: false, progress: 0, total: 199 },
     streams: [
@@ -141,6 +152,10 @@
     toast._t = setTimeout(() => el.classList.add("hidden"), 2500);
   }
 
+  function haptic(kind = 0) {
+    Native && Native.haptic && Native.haptic(kind);
+  }
+
   function persistState() {
     if (!Native) return;
     try {
@@ -172,6 +187,7 @@
     try {
       const p = JSON.parse(jsonStr);
       if (p.settings) Object.assign(state.settings, p.settings);
+      if (state.settings.txRegion !== "r2") state.settings.txRegion = "r1";
       if (Number(state.settings.audioMask) !== 0) state.settings.audioMask = 0;
       if (Number(state.settings.audioRxGain) > 14) state.settings.audioRxGain = 14;
       if (p.rfCfg) Object.assign(state.rfCfg, p.rfCfg);
@@ -200,7 +216,28 @@
   }
 
   function isTxSafe(f10) {
-    return (f10 >= 14400000 && f10 <= 14800000) || (f10 >= 43000000 && f10 <= 44000000);
+    const max2m = state.settings.txRegion === "r2" ? 14800000 : 14600000;
+    return (f10 >= 14400000 && f10 <= max2m) || (f10 >= 43000000 && f10 <= 44000000);
+  }
+
+  function resetRev() {
+    state.revActive = false;
+    state.revSaved = null;
+  }
+
+  function confirmAction(msg, onConfirm) {
+    openPrompt("Confirm Action", `
+      <div class="small" style="margin-bottom:8px;">${escHtml(msg)}</div>
+      <div class="row-actions">
+        <button id="p-cfm-cancel" class="ctrl-btn" style="flex:1;" type="button">CANCEL</button>
+        <button id="p-cfm-ok" class="ctrl-btn danger" style="flex:1;" type="button">YES, CLEAR</button>
+      </div>
+    `);
+    $("p-cfm-cancel").onclick = closePrompt;
+    $("p-cfm-ok").onclick = () => {
+      closePrompt();
+      onConfirm && onConfirm();
+    };
   }
 
   function activeGps() {
@@ -249,6 +286,16 @@
 
     const sm = rssiToS(state.radio.rssiDb);
     $("top-smeter").textContent = sm.s;
+    const bEl = $("top-batt");
+    if (bEl) {
+      const bv = Number(state.radio.battCv || 0);
+      if (bv > 0) {
+        bEl.textContent = `${(bv / 100).toFixed(2)}V`;
+        bEl.classList.remove("hidden");
+      } else {
+        bEl.classList.add("hidden");
+      }
+    }
 
     const g = activeGps();
     const gEl = $("btn-gps");
@@ -341,6 +388,9 @@
 
   function syncRfUi() {
     const rf = state.rfCfg;
+    const open = state.settings.rfCfgOpen !== false;
+    $("rf-cfg-body").classList.toggle("hidden", !open);
+    $("btn-rf-toggle").textContent = open ? "HIDE" : "SHOW";
     $("radio-mode-seg").querySelectorAll("button").forEach((b) =>
       b.classList.toggle("active", b.dataset.rmode === state.radioUiMode)
     );
@@ -365,6 +415,8 @@
   function applyChannel(ch, key) {
     if (!ch) return;
     stopSpectrumAndScan();
+    state.revActive = false;
+    state.revSaved = null;
     const rx10 = ch.rxFreq10 ?? ch.freq10;
     const tx10 = ch.txFreq10 ?? rx10;
     const diff = tx10 - rx10;
@@ -409,6 +461,14 @@
     const tag = $("vfo-band-tag");
     tag.textContent = txOk ? "HAM TX OK" : "RX ONLY";
     tag.style.color = txOk ? "var(--green)" : "var(--amber)";
+
+    const vfoCard = document.querySelector(".vfo-card");
+    if (vfoCard) vfoCard.classList.toggle("tx-active", !!state.radio.txOn);
+    const revBtn = $("btn-radio-rev");
+    if (revBtn) {
+      revBtn.classList.toggle("danger", !!state.revActive);
+      revBtn.disabled = !state.revActive && tx10 === f10;
+    }
 
     const rf = state.rfCfg;
     const txTxt = tx10 === f10 ? "Simplex" : `TX ${fmtFreq(tx10)}`;
@@ -501,27 +561,38 @@
           ? `${state.radioChannels.length} TD-H9 memory channel(s) loaded.`
           : `${state.channels.length} app saved channel(s).`);
 
+    const q = (state.chQuery || "").trim().toLowerCase();
     const box = $("channel-list");
     if (state.channelBank === "radio") {
-      $("ch-count").textContent = state.radioChannels.length;
+      const items = state.radioChannels.filter((c) => {
+        if (!q) return true;
+        const hay = `ch${c.number} ${c.number} ${c.name} ${fmtFreq(c.rxFreq10)} ${fmtFreq(c.txFreq10)} ${c.rxToneLabel || ""} ${c.txToneLabel || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+      $("ch-count").textContent = q ? `${items.length}/${state.radioChannels.length}` : state.radioChannels.length;
       if (!state.radioChannels.length) {
         box.innerHTML = `<div class="muted small">Connect TD-H9 (or start Demo) and tap SYNC RADIO to load channels 1..199</div>`;
         return;
       }
-      box.innerHTML = state.radioChannels
-        .map((c, idx) => {
+      if (!items.length) {
+        box.innerHTML = `<div class="muted small">No radio channels match "${escHtml(q)}"</div>`;
+        return;
+      }
+      box.innerHTML = items
+        .map((c) => {
+          const origIdx = state.radioChannels.indexOf(c);
           const txDiff = c.txFreq10 !== c.rxFreq10 ? ` &rarr; TX ${fmtFreq(c.txFreq10)}` : "";
           const tones = (c.rxToneRaw !== 0xFFFF || c.txToneRaw !== 0xFFFF)
             ? `<span class="badge">${escHtml(c.rxToneLabel || formatRfTone(c.rxToneRaw))}/${escHtml(c.txToneLabel || formatRfTone(c.txToneRaw))}</span>`
             : "";
           const active = state.activeChannelKey === `radio:${c.number}` ? " selected" : "";
           return `<div class="list-row${active}">
-            <div class="list-row-main" data-rch-tune="${idx}">
+            <div class="list-row-main" data-rch-tune="${origIdx}">
               <div class="list-row-title">CH ${c.number} ${escHtml(c.name)} <span class="badge">${c.am ? "AM" : "FM"}</span>${c.narrow ? `<span class="badge">N</span>` : ""}${tones}</div>
               <div class="list-row-sub mono">${fmtFreq(c.rxFreq10)}${txDiff} · ${["L", "M", "H"][c.power || 0]}</div>
             </div>
-            <button class="mini-btn primary" data-rch-tune="${idx}" type="button">TUNE</button>
-            <button class="mini-btn" data-rch-save="${idx}" type="button">+APP</button>
+            <button class="mini-btn primary" data-rch-tune="${origIdx}" type="button">TUNE</button>
+            <button class="mini-btn" data-rch-save="${origIdx}" type="button">+APP</button>
           </div>`;
         })
         .join("");
@@ -529,6 +600,7 @@
         el.addEventListener("click", () => {
           const ch = state.radioChannels[Number(el.dataset.rchTune)];
           if (!ch) return;
+          haptic(0);
           applyChannel(ch, `radio:${ch.number}`);
           toast(`CH${ch.number} ${ch.name} (${fmtFreq(ch.rxFreq10)})`);
         })
@@ -555,13 +627,25 @@
       return;
     }
 
-    $("ch-count").textContent = state.channels.length;
+    const appItems = state.channels.map((c, idx) => ({ c, idx })).filter(({ c }) => {
+      if (!q) return true;
+      const f = c.rxFreq10 ?? c.freq10;
+      const tx = c.txFreq10 ?? f;
+      const tl = (c.txToneRaw && c.txToneRaw !== 0xFFFF) ? formatRfTone(c.txToneRaw) : (c.toneLabel || "");
+      const hay = `${c.name} ${fmtFreq(f)} ${fmtFreq(tx)} ${tl}`.toLowerCase();
+      return hay.includes(q);
+    });
+    $("ch-count").textContent = q ? `${appItems.length}/${state.channels.length}` : state.channels.length;
     if (!state.channels.length) {
       box.innerHTML = `<div class="muted small">No app saved channels</div>`;
       return;
     }
-    box.innerHTML = state.channels
-      .map((c, idx) => {
+    if (!appItems.length) {
+      box.innerHTML = `<div class="muted small">No app channels match "${escHtml(q)}"</div>`;
+      return;
+    }
+    box.innerHTML = appItems
+      .map(({ c, idx }) => {
         const f = c.rxFreq10 ?? c.freq10;
         const tx = c.txFreq10 ?? f;
         const txDiff = tx !== f ? ` &rarr; TX ${fmtFreq(tx)}` : "";
@@ -573,6 +657,7 @@
             <div class="list-row-sub mono">${fmtFreq(f)}${txDiff}</div>
           </div>
           <button class="mini-btn primary" data-ch-tune="${idx}" type="button">TUNE</button>
+          <button class="mini-btn" data-ch-edit="${idx}" type="button">EDIT</button>
           <button class="mini-btn danger" data-ch-del="${idx}" type="button">&times;</button>
         </div>`;
       })
@@ -582,9 +667,13 @@
         const idx = Number(el.dataset.chTune);
         const ch = state.channels[idx];
         if (!ch) return;
+        haptic(0);
         applyChannel(ch, `app:${idx}`);
         toast(`Tuned ${ch.name} (${fmtFreq(ch.rxFreq10 ?? ch.freq10)})`);
       })
+    );
+    box.querySelectorAll("[data-ch-edit]").forEach((el) =>
+      el.addEventListener("click", () => openEditChannelPrompt(Number(el.dataset.chEdit)))
     );
     box.querySelectorAll("[data-ch-del]").forEach((el) =>
       el.addEventListener("click", () => {
@@ -593,6 +682,58 @@
         renderChannels();
       })
     );
+  }
+
+  function openEditChannelPrompt(idx) {
+    const ch = state.channels[idx];
+    if (!ch) return;
+    const rx10 = ch.rxFreq10 ?? ch.freq10 ?? 14480000;
+    const tx10 = ch.txFreq10 ?? rx10;
+    openPrompt(`Edit Channel #${idx + 1}`, `
+      <label>Name<input id="p-ec-name" type="text" maxlength="16" value="${escHtml(ch.name || "CH")}" /></label>
+      <div class="form-grid">
+        <label>RX (MHz)<input id="p-ec-rx" type="number" step="0.005" value="${(rx10 / 100000).toFixed(5)}" /></label>
+        <label>TX (MHz)<input id="p-ec-tx" type="number" step="0.005" value="${(tx10 / 100000).toFixed(5)}" /></label>
+        <label>Mode<select id="p-ec-am"><option value="0"${!ch.am ? " selected" : ""}>FM</option><option value="1"${ch.am ? " selected" : ""}>AM</option></select></label>
+        <label>BW<select id="p-ec-bw"><option value="0"${!ch.narrow ? " selected" : ""}>WIDE 25k</option><option value="1"${ch.narrow ? " selected" : ""}>NARROW</option></select></label>
+        <label>Power<select id="p-ec-pwr"><option value="0"${(ch.power || 0) === 0 ? " selected" : ""}>LOW</option><option value="1"${ch.power === 1 ? " selected" : ""}>MID</option><option value="2"${ch.power === 2 ? " selected" : ""}>HIGH</option></select></label>
+        <label>RX Tone<select id="p-ec-rxtone"></select></label>
+        <label>TX Tone<select id="p-ec-txtone"></select></label>
+      </div>
+      <button id="p-ec-save" class="ctrl-btn primary full" type="button">SAVE CHANGES</button>
+    `);
+    populateToneSelect($("p-ec-rxtone"));
+    populateToneSelect($("p-ec-txtone"));
+    setSelectToneValue($("p-ec-rxtone"), ch.rxToneRaw ?? 0xFFFF);
+    setSelectToneValue($("p-ec-txtone"), ch.txToneRaw ?? 0xFFFF);
+    $("p-ec-save").onclick = () => {
+      const nRx = Math.round(Number($("p-ec-rx").value) * 100000);
+      const nTx = Math.round(Number($("p-ec-tx").value) * 100000);
+      if (nRx < 1800000 || nRx > 60000000 || nTx < 1800000 || nTx > 60000000 || isNaN(nRx) || isNaN(nTx)) {
+        toast("Freq must be 18-600 MHz");
+        return;
+      }
+      const rxTone = Number($("p-ec-rxtone").value);
+      const txTone = Number($("p-ec-txtone").value);
+      const lblTone = txTone !== 0xFFFF ? txTone : rxTone;
+      state.channels[idx] = {
+        ...ch,
+        name: ($("p-ec-name").value || "CH").trim(),
+        freq10: nRx,
+        rxFreq10: nRx,
+        txFreq10: nTx,
+        rxToneRaw: rxTone,
+        txToneRaw: txTone,
+        am: $("p-ec-am").value === "1",
+        narrow: $("p-ec-bw").value === "1",
+        power: Number($("p-ec-pwr").value) || 0,
+        toneLabel: lblTone !== 0xFFFF ? formatRfTone(lblTone) : "",
+      };
+      persistState();
+      renderChannels();
+      closePrompt();
+      toast(`Updated ${state.channels[idx].name}`);
+    };
   }
 
   function renderCatchHits() {
@@ -618,9 +759,16 @@
       b.addEventListener("click", () => {
         const h = state.catchHits[Number(b.dataset.catchTune)];
         if (!h) return;
+        resetRev();
         state.radio.freq10 = h.freq10;
         state.radio.am = false;
         state.radio.spk = true;
+        if (h.toneRaw != null && h.toneRaw !== 0xFFFF) {
+          state.rfCfg.rxToneRaw = h.toneRaw;
+          state.rfCfg.txToneRaw = h.toneRaw;
+          syncRfUi();
+          pushRfCfg();
+        }
         Native && Native.tune(h.freq10, false, true);
         updateTopBar();
         updateRadioView();
@@ -630,11 +778,16 @@
       b.addEventListener("click", () => {
         const h = state.catchHits[Number(b.dataset.catchSave)];
         if (!h) return;
+        const tr = h.toneRaw != null ? h.toneRaw : 0xFFFF;
         state.channels.push({
           name: `CATCH ${fmtFreq(h.freq10).slice(0, 7)}`,
           freq10: h.freq10,
+          rxFreq10: h.freq10,
+          txFreq10: h.freq10,
+          rxToneRaw: tr,
+          txToneRaw: tr,
           am: false,
-          toneLabel: h.toneLabel || "",
+          toneLabel: h.toneLabel && h.toneLabel !== "NONE" ? h.toneLabel : "",
         });
         persistState();
         renderChannels();
@@ -879,6 +1032,7 @@
     $("btn-sheet-center").onclick = () => map && map.setView([st.lat, st.lon], 14);
     $("btn-sheet-msg").onclick = () => {
       sh.classList.add("hidden");
+      state.chats[st.call] = state.chats[st.call] || [];
       state.activePeer = st.call;
       switchTab("aprs");
       renderChat();
@@ -1043,7 +1197,12 @@
       curEl.classList.add("hidden");
     }
 
-    // Freq axis labels
+    // Freq axis labels + Spectrum Pro overlay (Avg trace, M1/M2 markers)
+    if (window.H9SpecPro) {
+      window.H9SpecPro.drawOverlay(ctx, W, H, s, toY, fmtFreq);
+      const dEl = $("spec-delta-readout");
+      if (dEl) dEl.textContent = window.H9SpecPro.getReadoutText(s, fmtFreq);
+    }
     ctx.fillStyle = "#8b9bb5";
     ctx.font = "10px monospace";
     ctx.fillText(fmtFreq(fStart), 4, H - 4);
@@ -1088,6 +1247,7 @@
 
   function startSpectrumFromPreset() {
     if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
+    window.H9Session && window.H9Session.acquire("spec");
     stopSmartScan(true);
     stopToneScan(false);
     const [a, b, bins] = resolveSpectrumRange();
@@ -1097,6 +1257,7 @@
     state.spec.bins = bins;
     state.spec.cur = new Array(bins).fill(38);
     state.spec.peak = new Array(bins).fill(38);
+    window.H9SpecPro && window.H9SpecPro.resetAvg();
     state.spec.running = true;
     $("btn-spec-run").textContent = "STOP";
     $("btn-spec-run").classList.add("danger");
@@ -1107,6 +1268,7 @@
   function stopSpectrum(sendCmd = true) {
     if (!state.spec.running) return;
     state.spec.running = false;
+    window.H9Session && window.H9Session.release("spec");
     $("btn-spec-run").textContent = "START";
     $("btn-spec-run").classList.remove("danger");
     if (sendCmd && Native) Native.specStop();
@@ -1115,6 +1277,7 @@
   function stopSpectrumAndScan() {
     stopSpectrum(false);
     stopSmartScan(false);
+    resetRev();
     stopToneScan(false);
     window.H9Tools && window.H9Tools.stopDualWatch && window.H9Tools.stopDualWatch();
     window.H9Pro && window.H9Pro.stopRf && window.H9Pro.stopRf();
@@ -1167,7 +1330,7 @@
       ? `${pg.lat.toFixed(5)}, ${pg.lon.toFixed(5)} | acc ${pg.acc != null ? Math.round(pg.acc) + "m" : "--"}${
           pg.alt != null ? " | alt " + Math.round(pg.alt) + "m" : ""
         }${pg.speedKmh != null ? " | " + Math.round(pg.speedKmh) + " km/h" : ""}`
-      : "Waiting for Xiaomi phone GPS fix...";
+      : "Waiting for phone GPS fix...";
     $("gps-card-phone").classList.toggle("selected", active.src === "PHONE" || state.gpsSource === "phone");
 
     const rg = state.radioGps;
@@ -1601,6 +1764,7 @@
   /* ---------------- SMART SCANNER + TONE SCAN ---------------- */
   function startSmartScan() {
     if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
+    window.H9Session && window.H9Session.acquire("scan");
     stopSpectrum(false);
     stopToneScan(false);
     const s10 = Math.round(Number($("scan-start").value) * 100000);
@@ -1630,6 +1794,7 @@
   function stopSmartScan(sendCmd = true) {
     if (!state.scan.running) return;
     state.scan.running = false;
+    window.H9Session && window.H9Session.release("scan");
     $("btn-scan-run").textContent = "START SCAN";
     $("btn-scan-run").classList.remove("danger");
     $("scan-status").textContent = `Stopped after ${state.scan.passes} sweeps`;
@@ -1663,6 +1828,7 @@
         const hit = state.scan.hits[f10];
         const useAm = !!(hit && hit.am);
         stopSmartScan(true);
+        resetRev();
         state.radio.freq10 = f10;
         state.radio.am = useAm;
         state.radio.spk = true;
@@ -1699,8 +1865,10 @@
 
   function startToneScan() {
     if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
+    window.H9Session && window.H9Session.acquire("tonescan");
     stopSpectrum(false);
     stopSmartScan(false);
+    resetRev();
     const f10 = Math.round(Number($("tone-freq").value || 145.5) * 100000);
     if (f10 < 1800000 || f10 > 60000000 || isNaN(f10)) { toast("Out of 18-600 MHz range"); return; }
     const spk = $("tone-spk") ? $("tone-spk").checked : true;
@@ -1721,6 +1889,7 @@
   function stopToneScan(mute = false) {
     if (!state.toneScan.running) return;
     state.toneScan.running = false;
+    window.H9Session && window.H9Session.release("tonescan");
     $("btn-tone-scan").textContent = "SCAN TONE";
     $("btn-tone-scan").classList.remove("danger");
     if (mute && Native) Native.setAudio(false);
@@ -1747,9 +1916,14 @@
       b.addEventListener("click", () => {
         const h = state.toneScan.hits[Number(b.dataset.toneSave)];
         if (!h) return;
+        const tr = h.toneRaw != null ? h.toneRaw : 0xFFFF;
         state.channels.push({
           name: `${h.toneLabel} ${fmtFreq(h.freq10).slice(0, 7)}`,
           freq10: h.freq10,
+          rxFreq10: h.freq10,
+          txFreq10: h.freq10,
+          rxToneRaw: tr,
+          txToneRaw: tr,
           am: false,
           toneLabel: h.toneLabel,
         });
@@ -1800,14 +1974,17 @@
             pttPressed = false;
             stopSpectrumAndScan();
             window.H9Tools && window.H9Tools.stopFoxGeiger && window.H9Tools.stopFoxGeiger();
-          } else if (
-            state.rfCfg.offsetMode !== "0" ||
-            state.rfCfg.rxToneRaw !== 0xFFFF ||
-            state.rfCfg.txToneRaw !== 0xFFFF ||
-            state.rfCfg.narrow ||
-            state.rfCfg.power !== 0
-          ) {
-            pushRfCfg();
+          } else {
+            Native && Native.setTxRegion && Native.setTxRegion(state.settings.txRegion === "r2");
+            if (
+              state.rfCfg.offsetMode !== "0" ||
+              state.rfCfg.rxToneRaw !== 0xFFFF ||
+              state.rfCfg.txToneRaw !== 0xFFFF ||
+              state.rfCfg.narrow ||
+              state.rfCfg.power !== 0
+            ) {
+              pushRfCfg();
+            }
           }
           updateTopBar();
           updateRadioView();
@@ -1860,7 +2037,7 @@
           toast(d.msg || (d.ok ? "aprs.fi OK" : "aprs.fi error"));
           break;
         case "status":
-          state.radio = { ...state.radio, ...d };
+          state.radio = { ...state.radio, ...d, lastStatusAt: Date.now() };
           updateTopBar();
           updateRadioView();
           if (state.toneScan.running) {
@@ -1868,7 +2045,7 @@
             $("tone-live").textContent = `TONE: ${tl} | RSSI: ${d.rssiDb - 160} dBm`;
             if (tl !== "NONE" && tl !== state.toneScan.lastTone) {
               state.toneScan.lastTone = tl;
-              const hit = { freq10: d.freq10 || state.toneScan.freq10, toneLabel: tl, rssiDb: d.rssiDb, time: new Date().toTimeString().slice(0, 8) };
+              const hit = { freq10: d.freq10 || state.toneScan.freq10, toneRaw: d.toneRaw ?? 0xFFFF, toneLabel: tl, rssiDb: d.rssiDb, time: new Date().toTimeString().slice(0, 8) };
               if (!state.toneScan.hits.some((x) => x.freq10 === hit.freq10 && x.toneLabel === hit.toneLabel)) {
                 state.toneScan.hits.unshift(hit);
                 state.toneScan.hits = state.toneScan.hits.slice(0, 20);
@@ -1918,7 +2095,7 @@
           break;
         case "catch_hit": {
           const time = new Date().toTimeString().slice(0, 8);
-          state.catchHits.unshift({ freq10: d.freq10, toneLabel: d.toneLabel, rssiDb: d.rssiDb, time });
+          state.catchHits.unshift({ freq10: d.freq10, toneRaw: d.toneRaw ?? 0xFFFF, toneLabel: d.toneLabel, rssiDb: d.rssiDb, time });
           state.catchHits = state.catchHits.slice(0, 20);
           renderCatchHits();
           toast(`Caught ${fmtFreq(d.freq10)} (${d.toneLabel})`);
@@ -1941,6 +2118,7 @@
                 $("spec-fps").textContent = `${Math.round(1000 / Math.max(16, now - state.spec.lastTick))} sw/s`;
               }
               state.spec.lastTick = now;
+              window.H9SpecPro && window.H9SpecPro.updateAvg(state.spec.cur);
               drawSpectrumFrame();
             }
           } else if (state.scan.running) {
@@ -2066,10 +2244,29 @@
             .join("");
           $("ble-list").querySelectorAll("[data-ble]").forEach((b) =>
             b.addEventListener("click", () => {
-              Native && Native.connectBle(b.dataset.ble);
+              const addr = b.dataset.ble;
+              const dev = state.bleFound[addr];
+              state.settings.lastBleAddress = addr;
+              state.settings.lastBleName = (dev && dev.name) ? dev.name : addr;
+              persistState();
+              renderReconnectUi();
+              Native && Native.connectBle(addr);
               closeAllModals();
             })
           );
+          break;
+        }
+        case "digital_tx": {
+          window.H9MorseStudio && window.H9MorseStudio.onDigitalTxEvent && window.H9MorseStudio.onDigitalTxEvent(d);
+          window.H9SstvRfTx && window.H9SstvRfTx.onDigitalTxEvent && window.H9SstvRfTx.onDigitalTxEvent(d);
+          break;
+        }
+        case "vol_ptt": {
+          if (d && d.blocked) toast("TX blocked outside allowed band / busy");
+          else if (d) {
+            state.radio.tx = !!d.down;
+            updateRadioView();
+          }
           break;
         }
       }
@@ -2078,9 +2275,17 @@
 
   /* ---------------- UI NAVIGATION & MODALS ---------------- */
   function switchTab(name) {
+    if (state.activeTab === "spec" && name !== "spec") {
+      stopSpectrum(true);
+    }
+    if (state.activeTab === "scan" && name !== "scan") {
+      stopSmartScan(true);
+      stopToneScan(false);
+    }
     if (state.activeTab === "tool" && name !== "tool") {
       window.H9Tools && window.H9Tools.onLeaveTool && window.H9Tools.onLeaveTool();
     }
+    window.H9Session && window.H9Session.onTabChanged && window.H9Session.onTabChanged(name);
     state.activeTab = name;
     document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
     document.querySelectorAll("#tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
@@ -2101,11 +2306,42 @@
     $("modal-prompt").classList.add("hidden");
   }
 
+  function renderReconnectUi() {
+    const btn = $("btn-ble-reconnect");
+    const addr = state.settings.lastBleAddress;
+    if (btn) {
+      btn.classList.toggle("hidden", !addr);
+      if (addr) {
+        btn.textContent = `Reconnect ${state.settings.lastBleName || addr}`;
+      }
+    }
+    const chk = $("chk-auto-reconn");
+    if (chk) chk.checked = !!state.settings.autoReconnect;
+  }
+
   function setupListeners() {
     document.querySelectorAll("#tabbar button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
     document.querySelectorAll(".close-modal").forEach((b) => (b.onclick = closeAllModals));
+    document.querySelectorAll(".modal").forEach((m) =>
+      m.addEventListener("click", (e) => {
+        if (e.target === m) closeAllModals();
+      })
+    );
 
-    $("btn-conn").onclick = () => { Native && Native.refreshTransport && Native.refreshTransport(); $("modal-conn").classList.remove("hidden"); };
+    $("btn-conn").onclick = () => {
+      renderReconnectUi();
+      Native && Native.refreshTransport && Native.refreshTransport();
+      $("modal-conn").classList.remove("hidden");
+    };
+    $("btn-ble-reconnect").onclick = () => {
+      if (!state.settings.lastBleAddress || !Native) return;
+      Native.connectBle(state.settings.lastBleAddress);
+      closeAllModals();
+    };
+    $("chk-auto-reconn").onchange = () => {
+      state.settings.autoReconnect = $("chk-auto-reconn").checked;
+      persistState();
+    };
     $("btn-ble-scan").onclick = () => {
       state.bleFound = {};
       $("ble-list").innerHTML = `<div class="muted small">Scanning BLE devices...</div>`;
@@ -2124,6 +2360,16 @@
 
     // Settings
     $("btn-settings").onclick = () => {
+      if (window.H9I18n && $("cfg-theme")) {
+        const lang = state.settings.lang || "en";
+        $("cfg-theme").innerHTML = window.H9I18n.THEMES.map((th) =>
+          `<option value="${th.id}">${escHtml(lang === "tr" ? th.labelTr : th.labelEn)}</option>`
+        ).join("");
+      }
+      if ($("cfg-theme")) $("cfg-theme").value = state.settings.theme || "dark";
+      if ($("cfg-lang")) $("cfg-lang").value = state.settings.lang || "en";
+      $("cfg-tx-region").value = state.settings.txRegion === "r2" ? "r2" : "r1";
+      if ($("cfg-vol-ptt")) $("cfg-vol-ptt").checked = !!state.settings.volPtt;
       $("cfg-call").value = state.settings.callsign;
       $("cfg-comment").value = state.settings.comment;
       $("cfg-sym").value = state.settings.sym;
@@ -2150,6 +2396,16 @@
       toast("Map tile cache cleared");
     };
     $("btn-save-settings").onclick = () => {
+      state.settings.theme = ($("cfg-theme") && $("cfg-theme").value) || "dark";
+      state.settings.lang = ($("cfg-lang") && $("cfg-lang").value) || "en";
+      if (window.H9I18n) {
+        window.H9I18n.applyTheme(state.settings.theme);
+        window.H9I18n.setLang(state.settings.lang);
+      }
+      state.settings.txRegion = $("cfg-tx-region").value === "r2" ? "r2" : "r1";
+      Native && Native.setTxRegion && Native.setTxRegion(state.settings.txRegion === "r2");
+      state.settings.volPtt = !!($("cfg-vol-ptt") && $("cfg-vol-ptt").checked);
+      Native && Native.setVolPtt && Native.setVolPtt(state.settings.volPtt);
       state.settings.callsign = ($("cfg-call").value || "N0CALL").toUpperCase().trim();
       state.settings.comment = $("cfg-comment").value || "H9 Command";
       state.settings.sym = $("cfg-sym").value;
@@ -2161,6 +2417,7 @@
       persistState();
       updateMeMarker();
       renderAprsBanner();
+      updateRadioView();
       closeAllModals();
       toast("Settings saved");
     };
@@ -2238,7 +2495,66 @@
       $("btn-spec-am").textContent = state.spec.am ? "AM" : "FM";
       if (state.spec.running) startSpectrumFromPreset();
     };
-    $("btn-spec-peak").onclick = () => { state.spec.peak = [...state.spec.cur]; };
+    $("btn-spec-peak").onclick = () => { state.spec.peak = [...state.spec.cur]; drawSpectrumFrame(false); };
+    const applyProSpan = (res) => {
+      if (!res) return;
+      $("spec-preset").value = "custom";
+      $("spec-c-start").value = (res.start10 / 100000).toFixed(3);
+      $("spec-c-end").value = (res.end10 / 100000).toFixed(3);
+      $("spec-c-bins").value = String(res.bins);
+      state.settings.specCustomStartMhz = Number($("spec-c-start").value);
+      state.settings.specCustomEndMhz = Number($("spec-c-end").value);
+      state.settings.specCustomBins = res.bins;
+      persistState();
+      $("spec-tap-readout").textContent = `${fmtFreq(res.start10)} - ${fmtFreq(res.end10)} MHz (${res.bins} bins)`;
+      if (state.spec.running) {
+        state.spec.cur = new Array(res.bins).fill(38);
+        state.spec.peak = new Array(res.bins).fill(38);
+        Native && Native.specStart(res.start10, res.step10, res.bins, state.spec.am);
+      } else {
+        drawSpectrumFrame(false);
+      }
+    };
+    const activeSpecBin = () => {
+      const s = state.spec;
+      const n = Math.max(1, s.cur.length || s.bins || 1);
+      const fEnd = s.start10 + (n - 1) * s.step10;
+      if (s.tapFreq10 && s.tapFreq10 >= s.start10 && s.tapFreq10 <= fEnd && fEnd > s.start10) {
+        return Math.min(n - 1, Math.max(0, Math.round(((s.tapFreq10 - s.start10) / (fEnd - s.start10)) * (n - 1))));
+      }
+      let best = 0;
+      for (let i = 1; i < n; i++) if ((s.cur[i] || 0) > (s.cur[best] || 0)) best = i;
+      return best;
+    };
+    $("btn-spec-panl").onclick = () => applyProSpan(window.H9SpecPro && window.H9SpecPro.panSpan(state.spec, -1));
+    $("btn-spec-panr").onclick = () => applyProSpan(window.H9SpecPro && window.H9SpecPro.panSpan(state.spec, 1));
+    $("btn-spec-zin").onclick = () => applyProSpan(window.H9SpecPro && window.H9SpecPro.zoomSpan(state.spec, 0.5));
+    $("btn-spec-zout").onclick = () => applyProSpan(window.H9SpecPro && window.H9SpecPro.zoomSpan(state.spec, 2.0));
+    $("btn-spec-mka").onclick = () => {
+      window.H9SpecPro && window.H9SpecPro.toggleMarker("a", activeSpecBin());
+      drawSpectrumFrame(false);
+    };
+    $("btn-spec-mkb").onclick = () => {
+      window.H9SpecPro && window.H9SpecPro.toggleMarker("b", activeSpecBin());
+      drawSpectrumFrame(false);
+    };
+    $("btn-spec-save").onclick = () => {
+      const cand = window.H9SpecPro && window.H9SpecPro.buildSaveCandidate(state.spec);
+      if (!cand) return;
+      state.channels.push({
+        name: cand.name,
+        freq10: cand.freq10,
+        rxFreq10: cand.freq10,
+        txFreq10: cand.freq10,
+        rxToneRaw: 0xFFFF,
+        txToneRaw: 0xFFFF,
+        am: !!cand.am,
+        toneLabel: "",
+      });
+      persistState();
+      renderChannels();
+      toast(`Saved ${cand.name} (${fmtFreq(cand.freq10)})`);
+    };
     bindSpectrumTap("cv-spec");
     bindSpectrumTap("cv-water");
 
@@ -2246,6 +2562,8 @@
     document.querySelectorAll(".step-btn").forEach((b) =>
       b.addEventListener("click", () => {
         stopSpectrumAndScan();
+        resetRev();
+        haptic(0);
         const f10 = Math.max(1800000, Math.min(60000000, state.radio.freq10 + Number(b.dataset.step)));
         state.radio.freq10 = f10;
         Native && Native.tune(f10, state.radio.am, state.radio.spk);
@@ -2263,6 +2581,7 @@
         const f10 = Math.round(Number($("p-vfo").value) * 100000);
         if (f10 < 1800000 || f10 > 60000000 || isNaN(f10)) { toast("Out of 18-600 MHz range"); return; }
         stopSpectrumAndScan();
+        resetRev();
         state.radio.freq10 = f10;
         Native && Native.tune(f10, state.radio.am, state.radio.spk);
         if (state.rfCfg.offsetMode !== "0") pushRfCfg();
@@ -2275,6 +2594,7 @@
     $("btn-radio-keypad").onclick = openFreqKeypad;
     $("btn-radio-mod").onclick = () => {
       stopSpectrumAndScan();
+      resetRev();
       state.radio.am = !state.radio.am;
       Native && Native.tune(state.radio.freq10, state.radio.am, state.radio.spk);
       if (state.rfCfg.offsetMode !== "0") pushRfCfg();
@@ -2296,6 +2616,7 @@
         toast("Connect BLE or Demo first");
         return;
       }
+      if (enable) window.H9Session && window.H9Session.acquire("phoneaudio");
       const mask = 0;
       const sq = Number(state.settings.audioSq) || 0;
       const gain = Math.min(14, Math.max(0, Number(state.settings.audioRxGain) || 0));
@@ -2304,18 +2625,77 @@
       if (ok) {
         state.radio.phoneAudioOn = enable;
         if (enable) state.radio.spk = false;
+        else window.H9Session && window.H9Session.release("phoneaudio");
       } else {
         state.radio.phoneAudioOn = false;
+        window.H9Session && window.H9Session.release("phoneaudio");
         toast("Phone audio failed to start");
       }
       updateRadioView();
     };
     $("btn-phone-audio").onclick = () => applyPhoneAudio(!state.radio.phoneAudioOn);
-    $("audio-adc-mask").onchange = () => {
-      state.settings.audioMask = 0;
+    window.H9Session && window.H9Session.register("phoneaudio", () => { if (state.radio.phoneAudioOn) applyPhoneAudio(false); }, { stopOnLeaveTool: false });
+    $("btn-audio-reset").onclick = () => {
+      state.settings.audioSq = 0;
+      state.settings.audioRxGain = 4;
+      state.settings.audioTxVol = 24;
+      $("audio-sq").value = "0";
+      $("audio-rx-gain").value = "4";
+      $("audio-tx-vol").value = "24";
+      syncAudioLabels();
       persistState();
       if (state.radio.phoneAudioOn) applyPhoneAudio(true);
-      else updateRadioView();
+      toast("Audio settings reset (SQ 0, Gain 4, Vol 24)");
+    };
+    $("btn-radio-rev").onclick = () => {
+      if (state.revActive && state.revSaved) {
+        state.radio.freq10 = state.revSaved.freq10;
+        state.rfCfg = { ...state.revSaved.rfCfg };
+        state.revActive = false;
+        state.revSaved = null;
+        toast("REV OFF");
+      } else {
+        const tx10 = effectiveTxFreq10();
+        if (tx10 === state.radio.freq10) { toast("Set repeater offset first"); return; }
+        state.revSaved = { freq10: state.radio.freq10, rfCfg: { ...state.rfCfg } };
+        state.rfCfg.offsetMode = "custom";
+        state.rfCfg.customTxFreq10 = state.radio.freq10;
+        const oldRxTone = state.rfCfg.rxToneRaw;
+        state.rfCfg.rxToneRaw = state.rfCfg.txToneRaw;
+        state.rfCfg.txToneRaw = oldRxTone;
+        state.radio.freq10 = tx10;
+        state.revActive = true;
+        toast(`REV ON: RX ${fmtFreq(tx10)}`);
+      }
+      haptic(0);
+      syncRfUi();
+      pushRfCfg();
+      Native && Native.tune(state.radio.freq10, state.radio.am, state.radio.spk);
+      updateTopBar();
+      updateRadioView();
+    };
+    const toggleRfCard = () => {
+      state.settings.rfCfgOpen = state.settings.rfCfgOpen === false;
+      syncRfUi();
+      persistState();
+    };
+    $("btn-rf-toggle").onclick = toggleRfCard;
+    $("vfo-rf-summary").onclick = toggleRfCard;
+    $("btn-rf-burst").onclick = () => {
+      if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
+      const tx10 = effectiveTxFreq10();
+      if (!isTxSafe(tx10)) { toast("TX outside Ham band"); return; }
+      haptic(1);
+      pushRfCfg();
+      if (Native && Native.sendToneBurst(tx10, 1750, 600)) {
+        toast(`TX 1750 Hz burst on ${fmtFreq(tx10)}`);
+      } else {
+        toast("Tone burst busy or blocked");
+      }
+    };
+    $("ch-search").oninput = () => {
+      state.chQuery = $("ch-search").value || "";
+      renderChannels();
     };
     $("radio-mode-seg").querySelectorAll("button").forEach((b) =>
       b.addEventListener("click", () => {
@@ -2401,23 +2781,30 @@
         renderChannels();
       }
     };
+    let audioCfgTimer = null;
+    const schedulePhoneAudioSync = () => {
+      clearTimeout(audioCfgTimer);
+      audioCfgTimer = setTimeout(() => {
+        if (state.radio.phoneAudioOn) applyPhoneAudio(true);
+      }, 120);
+    };
     $("audio-sq").oninput = () => {
       state.settings.audioSq = Number($("audio-sq").value) || 0;
       syncAudioLabels();
       persistState();
-      if (state.radio.phoneAudioOn) applyPhoneAudio(true);
+      schedulePhoneAudioSync();
     };
     $("audio-rx-gain").oninput = () => {
       state.settings.audioRxGain = Number($("audio-rx-gain").value);
       syncAudioLabels();
       persistState();
-      if (state.radio.phoneAudioOn) applyPhoneAudio(true);
+      schedulePhoneAudioSync();
     };
     $("audio-tx-vol").oninput = () => {
       state.settings.audioTxVol = Number($("audio-tx-vol").value);
       syncAudioLabels();
       persistState();
-      if (state.radio.phoneAudioOn) applyPhoneAudio(true);
+      schedulePhoneAudioSync();
     };
     syncAudioLabels();
     $("btn-radio-savech").onclick = () => {
@@ -2452,6 +2839,7 @@
       e.preventDefault();
       if (!pttBtn.disabled && Native) {
         pttPressed = true;
+        haptic(1);
         pushRfCfg();
         Native.voicePtt(true, effectiveTxFreq10());
       }
@@ -2460,6 +2848,7 @@
       if (!pttPressed && !state.radio.txOn) return;
       if (e && e.type && e.type.startsWith("touch") && e.preventDefault) e.preventDefault();
       pttPressed = false;
+      haptic(0);
       if (Native) Native.voicePtt(false, effectiveTxFreq10());
     };
     pttBtn.addEventListener("touchstart", startPtt, { passive: false });
@@ -2474,8 +2863,10 @@
       if (state.transport === "OFFLINE") { toast("Connect radio or start Demo first"); return; }
       stopSpectrumAndScan();
       if (state.radio.mode === 4) {
+        window.H9Session && window.H9Session.release("catch");
         Native && Native.tune(state.radio.freq10, state.radio.am, state.radio.spk);
       } else {
+        window.H9Session && window.H9Session.acquire("catch");
         Native && Native.catchStart(Number($("catch-band").value));
       }
     };
@@ -2578,17 +2969,23 @@
       })
     );
 
-    $("btn-catch-clear").onclick = () => { state.catchHits = []; renderCatchHits(); };
-    $("btn-ch-clear").onclick = () => {
-      if (state.channelBank === "radio") {
-        state.radioChannels = [];
-        toast("Cleared cached radio list");
-      } else {
-        state.channels = [];
+    $("btn-catch-clear").onclick = () => confirmAction("Clear all Freq Catch hits?", () => {
+      state.catchHits = [];
+      renderCatchHits();
+    });
+    $("btn-ch-clear").onclick = () => confirmAction(
+      state.channelBank === "radio" ? "Clear synced TD-H9 channel list?" : "Clear all app saved channels?",
+      () => {
+        if (state.channelBank === "radio") {
+          state.radioChannels = [];
+          toast("Cleared cached radio list");
+        } else {
+          state.channels = [];
+        }
+        persistState();
+        renderChannels();
       }
-      persistState();
-      renderChannels();
-    };
+    );
 
     // APRS Composer + Clear buttons
     $("comp-call").onchange = () => {
@@ -2614,21 +3011,43 @@
     );
     $("btn-map-grayline").onclick = () => window.H9App.mapApi.toggleGrayline();
 
-    $("btn-qth-clear").onclick = () => { state.qthPresets = []; persistState(); renderQthPresets(); };
-    $("btn-chat-clear").onclick = () => { state.chats = {}; state.activePeer = ""; persistState(); renderChat(); };
-    $("btn-feed-clear").onclick = () => { state.packets = []; renderPacketFeed(); };
+    $("btn-qth-clear").onclick = () => confirmAction("Clear all saved QTH presets?", () => {
+      state.qthPresets = []; persistState(); renderQthPresets();
+    });
+    $("btn-chat-clear").onclick = () => confirmAction("Clear all APRS chat threads?", () => {
+      state.chats = {}; state.activePeer = ""; persistState(); renderChat();
+    });
+    $("btn-feed-clear").onclick = () => confirmAction("Clear APRS packet feed?", () => {
+      state.packets = []; renderPacketFeed();
+    });
 
     // Scanner + Tone Scan
     $("scan-thresh").oninput = () => { $("scan-thresh-lbl").textContent = $("scan-thresh").value; };
     $("btn-scan-run").onclick = () => (state.scan.running ? stopSmartScan(true) : startSmartScan());
-    $("btn-scan-clear").onclick = () => { state.scan.hits = {}; renderScanHits(); };
-    $("btn-skip-clear").onclick = () => { state.skipList = []; persistState(); renderSkipList(); };
+    $("btn-scan-clear").onclick = () => confirmAction("Clear Smart Scan hits?", () => {
+      state.scan.hits = {}; renderScanHits();
+    });
+    $("btn-skip-clear").onclick = () => confirmAction("Clear all skip frequencies?", () => {
+      state.skipList = []; persistState(); renderSkipList();
+    });
     $("btn-tone-scan").onclick = () => (state.toneScan.running ? stopToneScan(true) : startToneScan());
-    $("btn-tone-clear").onclick = () => { state.toneScan.hits = []; renderToneScanHits(); };
+    $("btn-tone-clear").onclick = () => confirmAction("Clear detected tone hits?", () => {
+      state.toneScan.hits = []; renderToneScanHits();
+    });
     $("btn-tone-save").onclick = () => {
       const f10 = Math.round(Number($("tone-freq").value || 145.5) * 100000);
+      const tr = state.radio.toneRaw != null && state.radio.toneRaw !== 0xFFFF ? state.radio.toneRaw : 0xFFFF;
       const tl = state.radio.toneLabel && state.radio.toneLabel !== "NONE" ? state.radio.toneLabel : "";
-      state.channels.push({ name: `${tl || "FM"} ${fmtFreq(f10).slice(0, 7)}`, freq10: f10, am: false, toneLabel: tl });
+      state.channels.push({
+        name: `${tl || "FM"} ${fmtFreq(f10).slice(0, 7)}`,
+        freq10: f10,
+        rxFreq10: f10,
+        txFreq10: f10,
+        rxToneRaw: tr,
+        txToneRaw: tr,
+        am: false,
+        toneLabel: tl,
+      });
       persistState();
       renderChannels();
       toast(`Saved ${fmtFreq(f10)} ${tl ? "(" + tl + ")" : ""}`);
@@ -2724,6 +3143,17 @@
     openPrompt,
     closePrompt,
     stopSpectrumAndScan,
+    resetRev,
+    confirmAction,
+    syncRfUi,
+    pushRfCfg,
+    effectiveTxFreq10,
+    ctcssTenthsToBcd,
+    CTCSS_TENTHS,
+    DCS_CODES,
+    formatRfTone,
+    populateToneSelect,
+    setSelectToneValue,
     mapApi: {
       toggleGrayline() {
         if (!map) return;
@@ -2782,22 +3212,37 @@
   };
 
   function boot() {
+    let ver = "1.8.0";
     if (Native) {
       try {
         const cfg = JSON.parse(Native.getInitConfig());
         state.tileBaseUrl = cfg.tileBaseUrl || "";
         state.transport = cfg.transport || "OFFLINE";
         state.statusText = cfg.status || "";
+        if (cfg.versionName) ver = cfg.versionName;
         loadPersisted(cfg.savedState);
+        if ((!cfg.savedState || !cfg.savedState.includes("\"txRegion\"")) && typeof cfg.txRegion2 === "boolean") {
+          state.settings.txRegion = cfg.txRegion2 ? "r2" : "r1";
+        }
+        if ((!cfg.savedState || !cfg.savedState.includes("\"volPtt\"")) && typeof cfg.volPtt === "boolean") {
+          state.settings.volPtt = cfg.volPtt;
+        }
+        Native.setTxRegion && Native.setTxRegion(state.settings.txRegion === "r2");
+        Native.setVolPtt && Native.setVolPtt(!!state.settings.volPtt);
       } catch (_) {}
     }
+    if (window.H9I18n) {
+      window.H9I18n.applyTheme(state.settings.theme || "dark");
+      window.H9I18n.setLang(state.settings.lang || "en");
+    }
+    if ($("cfg-version")) $("cfg-version").textContent = `v${ver}`;
     $("spec-c-start").value = Number(state.settings.specCustomStartMhz || 144.0).toFixed(3);
     $("spec-c-end").value = Number(state.settings.specCustomEndMhz || 146.0).toFixed(3);
     $("spec-c-bins").value = String(state.settings.specCustomBins || 120);
     populateToneSelect($("rf-rx-tone"));
     populateToneSelect($("rf-tx-tone"));
     syncRfUi();
-    $("audio-adc-mask").value = "0";
+    renderReconnectUi();
     $("audio-sq").value = String(state.settings.audioSq ?? 0);
     $("audio-rx-gain").value = String(state.settings.audioRxGain ?? 4);
     $("audio-tx-vol").value = String(state.settings.audioTxVol ?? 24);
@@ -2808,6 +3253,31 @@
     initMap();
     window.H9App.renderAll();
     window.H9Tools && window.H9Tools.init && window.H9Tools.init();
+    if (window.H9Session) {
+      window.H9Session.register("spec", () => stopSpectrum(true));
+      window.H9Session.register("scan", () => stopSmartScan(true));
+      window.H9Session.register("tonescan", () => stopToneScan(false));
+      window.H9Session.register("catch", () => { if (state.radio.mode === 4 && Native) Native.specStop(); });
+      window.H9Session.register("dualwatch", () => window.H9Tools && window.H9Tools.stopDualWatch && window.H9Tools.stopDualWatch());
+      window.H9Session.register("foxhunt", () => window.H9Tools && window.H9Tools.stopFoxGeiger && window.H9Tools.stopFoxGeiger(), { stopOnLeaveTool: true });
+      window.H9Session.register("cw", () => window.H9Tools && window.H9Tools.stopCw && window.H9Tools.stopCw(), { stopOnLeaveTool: true });
+      window.H9Session.register("webradio", () => window.H9Tools && window.H9Tools.stopWebRadio && window.H9Tools.stopWebRadio(), { stopOnLeaveTool: false });
+      window.H9Session.register("bandwatch", () => window.H9Pro && window.H9Pro.stopRf && window.H9Pro.stopRf());
+      window.H9Session.register("digital_tx", () => Native && Native.stopDigitalTx && Native.stopDigitalTx(), { stopOnLeaveTool: true });
+      window.H9Session.register("sstv", () => {
+        window.H9Pro && window.H9Pro.stopMedia && window.H9Pro.stopMedia();
+        Native && Native.stopDigitalTx && Native.stopDigitalTx();
+      }, { stopOnLeaveTool: true });
+      window.H9Session.register("audiowf", () => window.H9Pro && window.H9Pro.stopMedia && window.H9Pro.stopMedia(), { stopOnLeaveTool: true });
+      window.H9Session.register("dtmf", () => window.H9Pro && window.H9Pro.stopMedia && window.H9Pro.stopMedia(), { stopOnLeaveTool: true });
+      window.H9Session.register("arsky", () => window.H9Pro && window.H9Pro.stopMedia && window.H9Pro.stopMedia(), { stopOnLeaveTool: true });
+    }
+    window.H9I18n && window.H9I18n.applyDom(document);
+    if (state.settings.autoReconnect && state.settings.lastBleAddress && state.transport === "OFFLINE" && Native) {
+      setTimeout(() => {
+        if (state.transport === "OFFLINE") Native.connectBle(state.settings.lastBleAddress);
+      }, 650);
+    }
   }
 
   document.addEventListener("DOMContentLoaded", boot);

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Compile and package FREQ CATCH as a standalone .h9mod module (API 5, 0x29F00)."""
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-import os; ML = Path(os.environ.get("H9_TOOLBOX", str(HERE.parents[1] / "h9toolbox"))) / "firmware-research" / "module-loader"
+ML = HERE.parents[1]
 COMMON = ML / "modules" / "common"
 ISA = ML.parent / "brick-breaker" / "tools" / "pi32v2-isa"
-CLANG = Path(os.environ.get("H9_CLANG", "clang"))
+CLANG = Path(r"C:\Users\furkan.akbulut\.gemini\antigravity\scratch\h9-toolchain\jieli-win\C$\JL\pi32\bin\clang.exe")
 
 sys.path.insert(0, str(ML))
 sys.path.insert(0, str(ISA))

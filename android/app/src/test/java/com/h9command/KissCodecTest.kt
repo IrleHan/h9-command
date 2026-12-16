@@ -112,6 +112,9 @@ class KissCodecTest {
         assertEquals(32.8541, fix.lon, 0.001)
 
         assertTrue(KissCodec.isTxBandAllowed(14_480_000L))
+        assertTrue(KissCodec.isTxBandAllowed(14_600_000L))
+        assertFalse(KissCodec.isTxBandAllowed(14_650_000L)) // ITU R1 default blocks 146-148 MHz
+        assertTrue(KissCodec.isTxBandAllowed(14_650_000L, region2 = true))
         assertTrue(KissCodec.isTxBandAllowed(43_350_000L))
         assertFalse(KissCodec.isTxBandAllowed(44_600_625L)) // PMR446 TX locked
         assertFalse(KissCodec.isTxBandAllowed(12_150_000L)) // Airband TX locked
@@ -147,11 +150,13 @@ class KissCodecTest {
 
     @Test
     fun boundaryFrequenciesAndMalformedKissFramesAreHandledSafely() {
-        // Exact TX band boundaries
+        // Exact TX band boundaries (ITU R1 default vs R2)
         assertTrue(KissCodec.isTxBandAllowed(14_400_000L))
-        assertTrue(KissCodec.isTxBandAllowed(14_800_000L))
+        assertTrue(KissCodec.isTxBandAllowed(14_600_000L))
+        assertFalse(KissCodec.isTxBandAllowed(14_600_001L))
+        assertTrue(KissCodec.isTxBandAllowed(14_800_000L, region2 = true))
         assertFalse(KissCodec.isTxBandAllowed(14_399_999L))
-        assertFalse(KissCodec.isTxBandAllowed(14_800_001L))
+        assertFalse(KissCodec.isTxBandAllowed(14_800_001L, region2 = true))
         assertTrue(KissCodec.isTxBandAllowed(43_000_000L))
         assertTrue(KissCodec.isTxBandAllowed(44_000_000L))
         assertFalse(KissCodec.isTxBandAllowed(42_999_999L))
@@ -290,5 +295,36 @@ class KissCodecTest {
         assertFalse(ev.channel.am)
         assertTrue(ev.channel.narrow)
         assertEquals(2, ev.channel.power)
+    }
+
+    @Test
+    fun setRegionBatteryStatusAndTxRingStatRoundTrip() {
+        val regFrames = mutableListOf<Pair<Int, ByteArray>>()
+        val framer = KissCodec.KissStreamFramer { c, p -> regFrames += c to p }
+        framer.feed(KissCodec.buildSetRegion(true))
+        framer.feed(KissCodec.buildSetRegion(false))
+        assertEquals(2, regFrames.size)
+        assertEquals(KissCodec.CMD_SET_REGION, regFrames[0].second[2].toInt() and 0xFF)
+        assertEquals(1, regFrames[0].second[3].toInt() and 0xFF)
+        assertEquals(0, regFrames[1].second[3].toInt() and 0xFF)
+
+        val stWire = byteArrayOf(
+            'H'.code.toByte(), 'L'.code.toByte(), KissCodec.RSP_STATUS.toByte(),
+            1, KissCodec.MODE_VFO.toByte(),
+            0x80.toByte(), 0xF2.toByte(), 0xDC.toByte(), 0x00,
+            0, 1, 78, 12,
+            0x70, 0x03,
+            0, 2,
+            0x36, 0x03 // 822 cV -> 8.22V
+        )
+        val stEv = KissCodec.parseFrame(KissCodec.CMD_SET_HARDWARE, stWire) as KissCodec.H9Event.StatusEvent
+        assertEquals(822, stEv.battCv)
+
+        val statWire = byteArrayOf(
+            'H'.code.toByte(), 'L'.code.toByte(), KissCodec.RSP_AUDIO_STAT.toByte(),
+            0x05, 0x00, 0x00, 18, 0x10, 0x01, 63
+        )
+        val statEv = KissCodec.parseFrame(KissCodec.CMD_SET_HARDWARE, statWire) as KissCodec.H9Event.AudioStatEvent
+        assertEquals(63, statEv.txRingPct)
     }
 }

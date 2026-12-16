@@ -248,6 +248,7 @@
     dualWatch.timer = null;
     dualWatch.running = false;
     dualWatch.locked = false;
+    window.H9Session && window.H9Session.release("dualwatch");
   }
 
   function startDualWatch() {
@@ -268,10 +269,14 @@
     dualWatch.dwellMs = Math.max(400, Math.min(5000, Math.round(Number(App.$("dw-dwell").value || 900))));
     dualWatch.running = true;
     dualWatch.leg = 0;
+    window.H9Session && window.H9Session.acquire("dualwatch");
+    let lastTuneAt = 0;
 
     const step = () => {
       if (!dualWatch.running) return;
-      if (App.state.radio.rssiDb >= dualWatch.sqDb) {
+      const statusAge = App.state.radio.lastStatusAt || 0;
+      const settled = (Date.now() - lastTuneAt >= 200) && (statusAge > lastTuneAt);
+      if (settled && App.state.radio.rssiDb >= dualWatch.sqDb) {
         dualWatch.locked = true;
         if (!App.state.radio.spk) {
           App.state.radio.spk = true;
@@ -284,8 +289,10 @@
       dualWatch.leg ^= 1;
       const f10 = Math.round((dualWatch.leg ? dualWatch.bMhz : dualWatch.aMhz) * 100000);
       const am = dualWatch.leg ? dualWatch.amB : dualWatch.amA;
+      App.resetRev && App.resetRev();
       App.state.radio.freq10 = f10;
       App.state.radio.am = am;
+      lastTuneAt = Date.now();
       Native && Native.tune(f10, am, false);
       if (App.$("dw-status")) App.$("dw-status").textContent = `Watching ${dualWatch.leg ? "B" : "A"}: ${App.fmtFreq(f10)} MHz`;
     };
@@ -323,7 +330,9 @@
       if (dualWatch.running) stopDualWatch(); else startDualWatch();
       renderDualWatchTool();
     };
-    App.$("btn-rssi-clr").onclick = () => { rssiHistory.length = 0; drawRssiTimeline(); };
+    App.$("btn-rssi-clr").onclick = () => App.confirmAction("Clear RSSI graph history?", () => {
+      rssiHistory.length = 0; drawRssiTimeline();
+    });
     drawRssiTimeline();
   }
 
@@ -341,8 +350,8 @@
     },
     {
       id: "pmr",
-      title: "PMR446 Channels 1-8 (RX Only)",
-      items: Array.from({ length: 8 }, (_, i) => ({
+      title: "PMR446 Channels 1-16 (RX Only)",
+      items: Array.from({ length: 16 }, (_, i) => ({
         name: `PMR CH${i + 1}`,
         freq10: 44600625 + i * 1250,
         am: false,
@@ -404,28 +413,47 @@
     { name: "LiveATC Air Traffic Audio", url: "https://www.liveatc.net/" },
   ];
 
+  const PRESET_STREAMS = [
+    { name: "SomaFM Groove Salad (HTTPS)", url: "https://ice1.somafm.com/groovesalad-128-mp3" },
+    { name: "SomaFM Space Station (HTTPS)", url: "https://ice1.somafm.com/spacestation-128-mp3" },
+    { name: "Radio Paradise Main (HTTPS)", url: "https://stream.radioparadise.com/mp3-128" },
+    { name: "Radio Swiss Jazz (HTTPS)", url: "https://stream.srg-ssr.ch/m/rsj/mp3_128" },
+  ];
+
+  function stopWebRadio() {
+    if (audioPlayer) {
+      try { audioPlayer.pause(); audioPlayer.src = ""; } catch (_) {}
+    }
+    playingUrl = "";
+    updateStreamStatus("Stopped");
+  }
+
   function ensurePlayer() {
     if (!audioPlayer) {
       audioPlayer = new Audio();
       audioPlayer.onplaying = () => updateStreamStatus(`Playing: ${playingUrl}`);
       audioPlayer.onpause = () => updateStreamStatus("Paused");
-      audioPlayer.onerror = () => updateStreamStatus("Stream playback error (check URL/codec)");
+      audioPlayer.onerror = () => updateStreamStatus("Stream playback error (check HTTPS URL/codec)");
     }
     return audioPlayer;
   }
 
   function updateStreamStatus(msg) {
-    const el = App.$("wr-status");
+    const el = App && App.$ && App.$("wr-status");
     if (el) el.textContent = msg;
   }
 
   function renderWebRadioTool() {
-    const streams = App.state.streams || [];
+    const streams = (App.state.streams && App.state.streams.length) ? App.state.streams : PRESET_STREAMS;
+    if (!App.state.streams || !App.state.streams.length) App.state.streams = PRESET_STREAMS.map((s) => ({ ...s }));
     toolShell("Internet Radio & WebSDR", "map", `
       <div class="card">
         <div class="card-head">
-          <span>Live Audio Streams (Icecast / MP3 / AAC)</span>
-          <button id="btn-wr-stop" class="mini-btn danger" type="button">STOP</button>
+          <span>Live HTTPS Audio Streams (Icecast / MP3 / AAC)</span>
+          <div class="row-actions">
+            <button id="btn-wr-presets" class="mini-btn accent" type="button">+ PRESETS</button>
+            <button id="btn-wr-stop" class="mini-btn danger" type="button">STOP</button>
+          </div>
         </div>
         <div id="wr-status" class="mono small" style="color:var(--cyan);">${playingUrl ? "Active: " + playingUrl : "Idle"}</div>
         <div class="form-grid">
@@ -449,7 +477,7 @@
 
       <div class="card">
         <div class="card-head"><span>Global WebSDR / KiwiSDR Hubs</span></div>
-        <div class="muted small">Open live HF/VHF/UHF SDR receivers directly in browser frame or system browser:</div>
+        <div class="muted small">Opens live HF/VHF/UHF SDR receivers safely in your external browser:</div>
         ${SDR_DIRECTORIES.map((s) => `
           <div class="list-row">
             <div class="list-row-main">
@@ -459,20 +487,21 @@
             <button class="mini-btn accent" data-sdr-open="${s.url}" type="button">OPEN</button>
           </div>
         `).join("")}
-        <div id="sdr-frame-wrap" class="hidden" style="margin-top:6px;">
-          <div class="row-between" style="margin-bottom:4px;">
-            <span class="small muted" id="sdr-cur-url"></span>
-            <button id="btn-sdr-close" class="mini-btn danger" type="button">CLOSE SDR</button>
-          </div>
-          <iframe id="sdr-iframe" style="width:100%; height:360px; border:1px solid var(--border); border-radius:8px; background:#000;" allow="autoplay; microphone"></iframe>
-        </div>
       </div>
     `);
 
-    App.$("btn-wr-stop").onclick = () => {
-      if (audioPlayer) { audioPlayer.pause(); audioPlayer.src = ""; }
-      playingUrl = "";
-      updateStreamStatus("Stopped");
+    App.$("btn-wr-stop").onclick = () => stopWebRadio();
+    App.$("btn-wr-presets").onclick = () => {
+      let added = 0;
+      PRESET_STREAMS.forEach((ps) => {
+        if (!App.state.streams.some((s) => s.url === ps.url)) {
+          App.state.streams.push({ ...ps });
+          added++;
+        }
+      });
+      App.persistState();
+      renderWebRadioTool();
+      App.toast(added ? `Added ${added} HTTPS preset(s)` : "All presets already saved");
     };
     App.$("btn-wr-add").onclick = () => {
       const name = (App.$("wr-name").value || "").trim() || "Radio Stream";
@@ -486,6 +515,7 @@
       b.addEventListener("click", () => {
         const s = App.state.streams[Number(b.dataset.wrPlay)];
         if (!s) return;
+        window.H9Session && window.H9Session.acquire("webradio");
         const p = ensurePlayer();
         playingUrl = s.name;
         p.src = s.url;
@@ -503,15 +533,13 @@
     App.$("tab-tool").querySelectorAll("[data-sdr-open]").forEach((b) =>
       b.addEventListener("click", () => {
         const url = b.dataset.sdrOpen;
-        App.$("sdr-frame-wrap").classList.remove("hidden");
-        App.$("sdr-cur-url").textContent = url;
-        App.$("sdr-iframe").src = url;
+        if (Native && Native.openExternalUrl) {
+          if (!Native.openExternalUrl(url)) App.toast("Could not open external browser");
+        } else {
+          window.open(url, "_blank", "noopener");
+        }
       })
     );
-    App.$("btn-sdr-close").onclick = () => {
-      App.$("sdr-iframe").src = "about:blank";
-      App.$("sdr-frame-wrap").classList.add("hidden");
-    };
   }
 
   /* -------- TOOL: MAIDENHEAD GRID & BEARING -------- */
@@ -601,10 +629,33 @@
       const d = 4.12 * (Math.sqrt(h1) + Math.sqrt(h2));
       App.$("rf-los-out").textContent = `Radio horizon: ~${d.toFixed(1)} km (4/3 Earth)`;
     };
+    const matchPrefix = (call, tok) => {
+      const parts = tok.split("-");
+      if (parts.length === 2 && parts[0].length === parts[1].length) {
+        const len = parts[0].length;
+        const p = call.slice(0, len);
+        return p.length === len && p >= parts[0] && p <= parts[1];
+      }
+      return call.startsWith(tok) || tok.startsWith(call);
+    };
     const renderPre = () => {
-      const q = (App.$("rf-pre-in").value || "").trim().toUpperCase();
-      const rows = PREFIX_TABLE.filter(([pre, c]) => !q || pre.includes(q) || c.toUpperCase().includes(q));
-      App.$("rf-pre-list").innerHTML = rows.map(([p, c]) => `<div class="list-row"><strong>${p}</strong><span class="muted">${c}</span></div>`).join("");
+      const q = (App.$("rf-pre-in").value || "").trim().toUpperCase().replace(/[^A-Z0-9/-]/g, "");
+      if (!q) {
+        App.$("rf-pre-list").innerHTML = PREFIX_TABLE.map(([p, c]) => `<div class="list-row"><strong>${p}</strong><span class="muted">${c}</span></div>`).join("");
+        return;
+      }
+      const ranked = PREFIX_TABLE.map(([pre, c]) => {
+        const toks = pre.split(",").map((x) => x.trim().toUpperCase());
+        let bestScore = 0;
+        toks.forEach((tok) => {
+          if (matchPrefix(q, tok)) bestScore = Math.max(bestScore, tok.includes("-") ? 2 : tok.length + 2);
+        });
+        if (!bestScore && c.toUpperCase().includes(q)) bestScore = 1;
+        return { pre, c, bestScore };
+      }).filter((x) => x.bestScore > 0).sort((a, b) => b.bestScore - a.bestScore);
+      App.$("rf-pre-list").innerHTML = ranked.length
+        ? ranked.map(({ pre, c }) => `<div class="list-row"><strong>${pre}</strong><span class="muted">${c}</span></div>`).join("")
+        : `<div class="muted small">No prefix match for "${App.escHtml(q)}"</div>`;
     };
     App.$("rf-w").oninput = () => updPwr(false);
     App.$("rf-dbm").oninput = () => updPwr(true);
@@ -712,18 +763,23 @@
   /* -------- TOOL: QSO LOGBOOK + ADIF -------- */
   function toAdif(list) {
     const fld = (name, val) => (val ? `<${name}:${val.length}>${val} ` : "");
+    const g = App.activeGps();
+    const myGrid = g && g.valid ? toGrid(g.lat, g.lon, 6) : "";
     return "H9 Command ADIF Export\n<ADIF_VER:5>3.1.4\n<EOH>\n" +
-      list.map((q) =>
-        fld("CALL", q.call) +
-        fld("QSO_DATE", q.date) +
-        fld("TIME_ON", q.time) +
-        fld("FREQ", q.freqMhz) +
-        fld("MODE", q.mode) +
-        fld("RST_SENT", q.rstS) +
-        fld("RST_RCVD", q.rstR) +
-        fld("GRIDSQUARE", q.grid) +
-        fld("COMMENT", q.note) + "<EOR>"
-      ).join("\n");
+      list.map((q) => {
+        const freqNum = Number(q.freqMhz);
+        const freqStr = Number.isFinite(freqNum) && freqNum > 0 ? freqNum.toFixed(5) : (q.freqMhz || "");
+        return fld("CALL", q.call) +
+          fld("QSO_DATE", q.date) +
+          fld("TIME_ON", q.time) +
+          fld("FREQ", freqStr) +
+          fld("MODE", q.mode) +
+          fld("RST_SENT", q.rstS) +
+          fld("RST_RCVD", q.rstR) +
+          fld("GRIDSQUARE", q.grid) +
+          fld("MY_GRIDSQUARE", myGrid) +
+          fld("COMMENT", q.note) + "<EOR>";
+      }).join("\n");
   }
 
   function renderLogbookTool() {
@@ -739,7 +795,7 @@
         </div>
         <div class="form-grid">
           <label>Callsign<input id="qso-call" type="text" placeholder="TB2ABC" /></label>
-          <label>Freq (MHz)<input id="qso-freq" type="text" value="${(App.state.radio.freq10 / 100000).toFixed(3)}" /></label>
+          <label>Freq (MHz)<input id="qso-freq" type="text" value="${(App.state.radio.freq10 / 100000).toFixed(5)}" /></label>
           <label>Mode<select id="qso-mode"><option>FM</option><option>AM</option><option>USB</option><option>LSB</option><option>CW</option><option>APRS</option></select></label>
           <label>RST (S/R)<input id="qso-rst" type="text" value="59/59" /></label>
           <label>Grid<input id="qso-grid" type="text" placeholder="KN41lb" /></label>
@@ -752,6 +808,7 @@
           <span>Logged QSOs</span>
           <div class="row-actions">
             <button id="btn-qso-adif" class="mini-btn accent" type="button">ADIF</button>
+            <button id="btn-qso-adif-save" class="mini-btn primary" type="button">SAVE</button>
             <button id="btn-qso-clr" class="mini-btn danger" type="button">CLR</button>
           </div>
         </div>
@@ -797,7 +854,20 @@
       if (navigator.clipboard) navigator.clipboard.writeText(out.value).catch(() => {});
       App.toast("ADIF generated (& copied if supported)");
     };
-    App.$("btn-qso-clr").onclick = () => { App.state.qsoLog = []; App.persistState(); renderLogbookTool(); };
+    App.$("btn-qso-adif-save").onclick = () => {
+      const txt = toAdif(App.state.qsoLog);
+      const fname = `h9_qso_${new Date().toISOString().slice(0, 10)}.adi`;
+      if (Native && Native.saveMediaFile) {
+        const b64 = btoa(unescape(encodeURIComponent(txt)));
+        const ok = Native.saveMediaFile(fname, "text/plain", b64);
+        App.toast(ok ? `Saved Downloads/H9Command/${fname}` : "Save failed");
+      } else {
+        App.toast("File save unavailable in browser");
+      }
+    };
+    App.$("btn-qso-clr").onclick = () => App.confirmAction("Clear entire QSO Logbook?", () => {
+      App.state.qsoLog = []; App.persistState(); renderLogbookTool();
+    });
     App.$("qso-list").querySelectorAll("[data-qso-del]").forEach((b) =>
       b.addEventListener("click", () => {
         App.state.qsoLog.splice(Number(b.dataset.qsoDel), 1);
@@ -847,7 +917,9 @@
     App.$("btn-bk-export").onclick = () => {
       const snap = {
         settings: App.state.settings,
+        rfCfg: App.state.rfCfg,
         channels: App.state.channels,
+        radioChannels: App.state.radioChannels,
         qthPresets: App.state.qthPresets,
         skipList: App.state.skipList,
         chats: App.state.chats,
@@ -865,7 +937,10 @@
       try {
         const d = JSON.parse(App.$("bk-json").value || "{}");
         if (d.settings) Object.assign(App.state.settings, d.settings);
+        if (d.txRegion === "r1" || d.txRegion === "r2") App.state.settings.txRegion = d.txRegion;
+        if (d.rfCfg) Object.assign(App.state.rfCfg, d.rfCfg);
         if (Array.isArray(d.channels)) App.state.channels = d.channels;
+        if (Array.isArray(d.radioChannels)) App.state.radioChannels = d.radioChannels;
         if (Array.isArray(d.qthPresets)) App.state.qthPresets = d.qthPresets;
         if (Array.isArray(d.skipList)) App.state.skipList = d.skipList;
         if (d.chats && typeof d.chats === "object") App.state.chats = d.chats;
@@ -873,6 +948,9 @@
         if (Array.isArray(d.customRepeaters)) App.state.customRepeaters = d.customRepeaters;
         if (Array.isArray(d.foxRays)) App.state.foxRays = d.foxRays;
         if (Array.isArray(d.qsoLog)) App.state.qsoLog = d.qsoLog;
+        Native && Native.setTxRegion && Native.setTxRegion(App.state.settings.txRegion === "r2");
+        App.syncRfUi && App.syncRfUi();
+        App.pushRfCfg && App.pushRfCfg();
         App.persistState();
         App.renderAll();
         App.toast("Backup restored!");
@@ -925,29 +1003,59 @@
             <div class="list-row-title">${App.escHtml(r.call)} <span class="badge">${App.escHtml(r.tone)} Hz</span></div>
             <div class="list-row-sub mono">${r.rxMhz.toFixed(3)} (${App.escHtml(r.shift || "-0.600")}) &middot; ${App.escHtml(r.city)}${r.km < 9999 ? ` &middot; ${r.km.toFixed(1)}km ${r.brg}` : ""}</div>
           </div>
-          <button class="mini-btn primary" data-rp-tune="${r.rxMhz}" type="button">TUNE</button>
+          <button class="mini-btn primary" data-rp-tune="${i}" type="button">TUNE</button>
           <button class="mini-btn accent" data-rp-save="${i}" type="button">SAVE</button>
           ${r.customIdx >= 0 ? `<button class="mini-btn danger" data-rp-del="${r.customIdx}" type="button">&times;</button>` : ""}
         </div>
       `).join("");
+      const parseRpToneRaw = (toneStr) => {
+        const t = Math.round(parseFloat(toneStr || "0") * 10);
+        return (t >= 600 && t <= 2600 && App.ctcssTenthsToBcd) ? App.ctcssTenthsToBcd(t) : 0xFFFF;
+      };
+      const rpTx10 = (cur) => {
+        const rx10 = Math.round(Number(cur.rxMhz) * 100000);
+        const shift10 = Math.round(Number(cur.shift || 0) * 100000);
+        return { rx10, tx10: Math.max(1800000, Math.min(60000000, rx10 + shift10)), shift10 };
+      };
       App.$("rp-list").querySelectorAll("[data-rp-tune]").forEach((b) =>
         b.addEventListener("click", () => {
-          const f10 = Math.round(Number(b.dataset.rpTune) * 100000);
+          const cur = rows[Number(b.dataset.rpTune)];
+          if (!cur) return;
+          const { rx10, tx10, shift10 } = rpTx10(cur);
+          const toneRaw = parseRpToneRaw(cur.tone);
           App.stopSpectrumAndScan();
-          App.state.radio.freq10 = f10;
+          App.resetRev && App.resetRev();
+          App.state.rfCfg.offsetMode = [-60000, 60000, -760000, 760000, -160000, 160000, -500000, 500000, 0].includes(shift10)
+            ? String(shift10) : "custom";
+          App.state.rfCfg.customTxFreq10 = tx10;
+          App.state.rfCfg.rxToneRaw = toneRaw;
+          App.state.rfCfg.txToneRaw = toneRaw;
+          App.state.radio.freq10 = rx10;
           App.state.radio.am = false;
           App.state.radio.spk = true;
-          Native && Native.tune(f10, false, true);
+          App.syncRfUi && App.syncRfUi();
+          App.pushRfCfg && App.pushRfCfg();
+          Native && Native.tune(rx10, false, true);
           App.renderAll();
-          App.toast(`Repeater RX: ${App.fmtFreq(f10)} MHz`);
+          App.toast(`Repeater: ${App.fmtFreq(rx10)} / TX ${App.fmtFreq(tx10)} (${cur.tone || "OFF"})`);
         })
       );
       App.$("rp-list").querySelectorAll("[data-rp-save]").forEach((b) =>
         b.addEventListener("click", () => {
-          const q2 = (App.$("rp-filter").value || "").trim().toUpperCase();
-          const cur = all.filter((r) => !q2 || `${r.call} ${r.city} ${r.rxMhz}`.toUpperCase().includes(q2))[Number(b.dataset.rpSave)];
+          const cur = rows[Number(b.dataset.rpSave)];
           if (!cur) return;
-          App.state.channels.push({ name: cur.call.slice(0, 14), freq10: Math.round(cur.rxMhz * 100000), am: false, toneLabel: cur.tone });
+          const { rx10, tx10 } = rpTx10(cur);
+          const toneRaw = parseRpToneRaw(cur.tone);
+          App.state.channels.push({
+            name: cur.call.slice(0, 14),
+            freq10: rx10,
+            rxFreq10: rx10,
+            txFreq10: tx10,
+            rxToneRaw: toneRaw,
+            txToneRaw: toneRaw,
+            am: false,
+            toneLabel: cur.tone ? `${cur.tone} Hz` : "",
+          });
           App.persistState();
           App.renderAll();
           App.toast(`Saved ${cur.call}`);
@@ -1022,6 +1130,7 @@
         b.addEventListener("click", () => {
           const f10 = Math.round(Number(b.dataset.satTune) * 100000);
           App.stopSpectrumAndScan();
+          App.resetRev && App.resetRev();
           App.state.radio.freq10 = f10;
           App.state.radio.am = false;
           App.state.radio.spk = true;
@@ -1138,13 +1247,13 @@
       renderFoxhuntTool();
       App.toast(`Locked ${brg}° bearing`);
     };
-    App.$("btn-fox-clr").onclick = () => {
+    App.$("btn-fox-clr").onclick = () => App.confirmAction("Clear all locked Foxhunt bearings?", () => {
       App.state.foxRays = [];
       foxState.peakDb = 0;
       App.persistState();
       App.mapApi.renderFoxRays();
       renderFoxhuntTool();
-    };
+    });
     App.$("btn-fox-map").onclick = () => App.switchTab("map");
     App.$("fox-rays-list").querySelectorAll("[data-fox-del]").forEach((b) =>
       b.addEventListener("click", () => {
@@ -1219,6 +1328,7 @@
         <div class="row-actions">
           <button id="btn-exp-gpx" class="ctrl-btn accent" style="flex:1;" type="button">EXPORT GPX</button>
           <button id="btn-exp-csv" class="ctrl-btn accent" style="flex:1;" type="button">EXPORT CSV</button>
+          <button id="btn-om-save" class="ctrl-btn primary" type="button">SAVE</button>
         </div>
         <textarea id="om-export-out" class="hidden mono" rows="7"></textarea>
       </div>
@@ -1253,6 +1363,20 @@
       if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
       App.toast("CSV packet export generated");
     };
+    App.$("btn-om-save").onclick = () => {
+      const txt = (App.$("om-export-out").value || "").trim();
+      if (!txt) { App.toast("Tap EXPORT GPX or EXPORT CSV first"); return; }
+      const isGpx = txt.startsWith("<?xml") || txt.includes("<gpx");
+      const ext = isGpx ? "gpx" : "csv";
+      const fname = `h9_export_${Date.now()}.${ext}`;
+      if (Native && Native.saveMediaFile) {
+        const b64 = btoa(unescape(encodeURIComponent(txt)));
+        const ok = Native.saveMediaFile(fname, isGpx ? "application/gpx+xml" : "text/csv", b64);
+        App.toast(ok ? `Saved Downloads/H9Command/${fname}` : "Save failed");
+      } else {
+        App.toast("File save unavailable");
+      }
+    };
   }
 
   function onLeaveTool() {
@@ -1264,6 +1388,7 @@
   function openTool(id) {
     closeDrawer();
     onLeaveTool();
+    window.H9Session && window.H9Session.onToolChanged && window.H9Session.onToolChanged(id);
     activeTool = id;
     App.switchTab("tool");
     switch (id) {
@@ -1277,7 +1402,10 @@
       case "webradio": renderWebRadioTool(); break;
       case "grid": renderGridTool(); break;
       case "rfcalc": renderRfCalcTool(); break;
-      case "morse": renderMorseTool(); break;
+      case "morse":
+        if (window.H9MorseStudio) window.H9MorseStudio.render();
+        else renderMorseTool();
+        break;
       case "logbook": renderLogbookTool(); break;
       case "backup": renderBackupTool(); break;
       default:
@@ -1291,6 +1419,7 @@
     stopCw,
     stopDualWatch,
     stopFoxGeiger,
+    stopWebRadio,
     onLeaveTool,
     getActiveTool: () => activeTool,
     getSatellites: () => satCache,

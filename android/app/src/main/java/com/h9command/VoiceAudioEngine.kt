@@ -6,6 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Process
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -22,8 +25,11 @@ class VoiceAudioEngine(
     private val txActive = AtomicBoolean(false)
     private val trackLock = Any()
 
+    private val rxQueue = ArrayBlockingQueue<ShortArray>(16)
+
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var audioRecord: AudioRecord? = null
+    private var rxThread: Thread? = null
     private var txThread: Thread? = null
 
     @Volatile private var lastRxLevel = 0
@@ -68,14 +74,27 @@ class VoiceAudioEngine(
                 return false
             }
             audioTrack = track
+            rxQueue.clear()
             rxPaused.set(false)
             rxActive.set(true)
+            rxThread = thread(isDaemon = true, name = "H9VoiceRx") {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                while (rxActive.get()) {
+                    val pcm = runCatching { rxQueue.poll(40L, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    if (!rxActive.get() || rxPaused.get()) continue
+                    val t = audioTrack ?: break
+                    runCatching {
+                        t.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    }
+                }
+            }
             return true
         }
     }
 
     fun pauseRx() {
         rxPaused.set(true)
+        rxQueue.clear()
         synchronized(trackLock) {
             runCatching { audioTrack?.pause(); audioTrack?.flush() }
         }
@@ -93,6 +112,16 @@ class VoiceAudioEngine(
     fun stopRx() {
         rxActive.set(false)
         rxPaused.set(false)
+        rxQueue.clear()
+        val rt = rxThread
+        rxThread = null
+        synchronized(trackLock) {
+            runCatching { audioTrack?.pause(); audioTrack?.flush() }
+        }
+        if (rt != null && Thread.currentThread() !== rt) {
+            runCatching { rt.interrupt() }
+            runCatching { rt.join(500) }
+        }
         synchronized(trackLock) {
             releaseTrackLocked()
         }
@@ -106,13 +135,8 @@ class VoiceAudioEngine(
         if (pcm.isEmpty()) return
         lastRxLevel = ImaAdpcm.rmsPercent(pcm)
         maybeEmitLevel(force = false)
-        synchronized(trackLock) {
-            val track = audioTrack ?: return
-            if (rxActive.get() && !rxPaused.get()) {
-                runCatching {
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
-                }
-            }
+        while (!rxQueue.offer(pcm)) {
+            rxQueue.poll()
         }
     }
 
@@ -143,18 +167,26 @@ class VoiceAudioEngine(
         audioRecord = rec
         txActive.set(true)
         txThread = thread(isDaemon = true, name = "H9VoiceTx") {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val pcm = ShortArray(ImaAdpcm.FRAME_SAMPLES)
             var seq = 0
             var stepIdx = 0
             while (txActive.get()) {
-                val read = runCatching {
-                    rec.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
-                }.getOrDefault(-1)
-                if (read <= 0) break
-                val slice = if (read == pcm.size) pcm else pcm.copyOf(read)
-                lastTxLevel = ImaAdpcm.rmsPercent(slice)
+                var filled = 0
+                while (filled < pcm.size && txActive.get()) {
+                    val read = runCatching {
+                        rec.read(pcm, filled, pcm.size - filled, AudioRecord.READ_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (read <= 0) {
+                        filled = -1
+                        break
+                    }
+                    filled += read
+                }
+                if (filled < pcm.size) break
+                lastTxLevel = ImaAdpcm.rmsPercent(pcm)
                 maybeEmitLevel(force = false)
-                val (encoded, nextIdx) = ImaAdpcm.encodeFrame(slice, seq, stepIdx)
+                val (encoded, nextIdx) = ImaAdpcm.encodeFrame(pcm, seq, stepIdx)
                 seq = (seq + 1) and 0xFF
                 stepIdx = nextIdx
                 onTxFrame(encoded)
@@ -182,16 +214,17 @@ class VoiceAudioEngine(
 
     fun stopTx() {
         txActive.set(false)
+        val t = txThread
+        txThread = null
+        if (t != null && Thread.currentThread() !== t) {
+            runCatching { t.interrupt() }
+            runCatching { t.join(500) }
+        }
         val rec = audioRecord
         audioRecord = null
         runCatching {
             rec?.stop()
             rec?.release()
-        }
-        val t = txThread
-        txThread = null
-        if (t != null && Thread.currentThread() !== t) {
-            runCatching { t.join(250) }
         }
         lastTxLevel = 0
         maybeEmitLevel(force = true)

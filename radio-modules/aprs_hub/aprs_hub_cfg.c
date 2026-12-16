@@ -60,8 +60,7 @@ static int nor_ownership_ok(const struct h9_api *api)
     api->read(dir, GAME_DIR, sizeof dir);
     if (!eq_bytes(dir, (const uint8_t *)"H9DATA01", 8u)) return 1;
     uint32_t extent = get32(dir + 8u);
-    if (extent <= (SECTOR_A - 0xA20000u)) return 1;
-    return 0;
+    return (SECTOR_A + 0x2000u <= 0xA20000u) || (extent <= SECTOR_A - 0xA20000u);
 }
 
 static int inspect_sector(const struct h9_api *api, uint32_t base, uint8_t buf[REC_BYTES], uint32_t *gen, int *empty)

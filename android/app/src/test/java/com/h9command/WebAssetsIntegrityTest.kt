@@ -74,7 +74,17 @@ class WebAssetsIntegrityTest {
         }
         assertTrue("Expected >= 25 @JavascriptInterface methods", bridges.size >= 25)
 
-        val jsFiles = listOf("app.js", "tools.js", "tools_pro.js").map { it to File(assets, it).readText() }
+        val jsFiles = listOf(
+            "i18n.js",
+            "rf_session.js",
+            "spectrum_pro.js",
+            "rf_tx_panel.js",
+            "morse_studio.js",
+            "sstv_rf_tx.js",
+            "app.js",
+            "tools.js",
+            "tools_pro.js"
+        ).map { it to File(assets, it).readText() }
         val html = File(assets, "index.html").readText()
 
         // 2. Every Native.fn(...) call must exist and pass valid arg count

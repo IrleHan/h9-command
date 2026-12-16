@@ -168,6 +168,7 @@ static unsigned read_db(void)
 
 static void capture_radio(struct saved_radio *s)
 {
+    if (CATCH_RF_ASLEEP) catch_wake();
     s->frequency = CATCH_FREQ;
     s->mod = CATCH_MOD;
     s->band = CATCH_BAND;

@@ -64,6 +64,7 @@ int pl_part_read(unsigned partition, unsigned offset, void *dst, unsigned length
 #define PL_BT_EXT_MODE (*(const volatile uint8_t *)0xC1B0u)
 #define PL_BT_SPK      (*(const volatile uint8_t *)(0xC0F0u + 204u))
 #define PL_BLE_HANDLE  (*(const volatile uint16_t *)0x11B5Au)
+#define PL_BATT_CV     (*(const volatile uint16_t *)0x11B80u)
 #define PL_PROGRAMMING (*(const volatile uint32_t *)0x11E64u)
 #define PL_TRIM_UHF    (*(const volatile int16_t *)0x12136u)
 #define PL_TRIM_VHF    (*(const volatile int16_t *)0x12138u)
@@ -95,11 +96,12 @@ enum {
     TONE_NONE = 0xFFFFu,
     MIN_RX = 1800000u,
     MAX_RX = 60000000u,
-    TX_WATCHDOG_TICKS = 2000u, /* 20 s safety limit */
+    TX_WATCHDOG_TICKS = 2000u,   /* 20 s safety limit without live TX audio */
+    TX_AUDIO_IDLE_TICKS = 1500u, /* 15 s cutoff if phone audio TX stream stops */
     SPEC_CHUNK_BINS = 40u,
     SPEC_MAX_BINS = 240u,
     RING_BUF_MAX = 140u,
-    WIRE_MAX = 360u,
+    WIRE_MAX = 520u,
     AUD_RATE = 8000u,
     AUD_DMA_PTS = 128u,
     AUD_RING_PTS = 512u,
@@ -128,6 +130,7 @@ enum {
     CMD_AUDIO_TX = 0x0Au,
     CMD_RF_CFG = 0x0Bu,
     CMD_CH_READ = 0x0Cu,
+    CMD_SET_REGION = 0x0Du,
     RSP_STATUS = 0x81u,
     RSP_SPEC_CHUNK = 0x83u,
     RSP_GPS_NMEA = 0x85u,
@@ -185,13 +188,9 @@ static const uint16_t ima_step[89] = {
 
 static const int8_t ima_idx_tbl[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
 
-static const struct { uint8_t off; uint32_t mmask; } analog_flds[] = {
-    { 0u, 0x00000003u },
-    { 12u, 0x00010008u },
-    { 32u, 0x00031F00u },
-    { 40u, 0xFFFFC000u },
-    { 44u, 0x001FFFF0u },
-    { 48u, 0x0AF3CD57u }
+static const uint8_t analog_off[6] = { 0u, 12u, 32u, 40u, 44u, 48u };
+static const uint32_t analog_mask[6] = {
+    0x00000003u, 0x00010008u, 0x00031F00u, 0xFFFFC000u, 0x001FFFF0u, 0x0AF3CD57u
 };
 
 struct pl_live_link {
@@ -210,26 +209,27 @@ struct saved_radio {
 };
 
 struct pl_state {
+    /* Hot scalar/pointer fields kept in low offsets for compact pi32v2 loads/stores. */
+    struct pl_adc_sess *adc;
+    uint32_t cur_freq, tx_freq, rf_tx_freq, spec_start, spec_step, catch_prev_freq, catch_filter_tick;
+    uint32_t status_tick, ui_tick, tx_tick, tx_aud_tick;
+    uint32_t rx_pkts, tx_pkts, aprs_cnt;
+    uint16_t rx_reg30, spec_total, spec_pos, cur_tone, rf_rx_tone, rf_rx_wire, rf_tx_tone;
+    uint16_t ring_len, nmea_len, bk_mic_lvl, tx_head, tx_tail;
+    uint8_t mode, cur_am, spk_on, tx_on, xport, spec_am, spec_uhf, ble_chunk;
+    uint8_t rf_bw, rf_pwr, rf_rx_ttype, rf_tx_ttype, tx_region;
+    uint8_t audio_en, audio_sq, audio_mask, rx_gain, tx_vol, dac_init, adc_err, peak_pct;
+    uint8_t catch_band, catch_uhf, ring_esc, rssi_db, noise, dirty, ui_force, sq_open;
+    uint8_t local_mode, menu_down, nav_down, rx_adpcm_idx, aud_seq;
     struct saved_radio saved;
+    uint8_t aud_frame[AUD_FRAME_BYTES];
+    uint8_t spec_hdr[12u + SPEC_CHUNK_BINS];
+    uint8_t ring_buf[RING_BUF_MAX];
+    char nmea_line[84];
     struct h9_kiss_frame rx_frame;
     uint8_t wire[WIRE_MAX];
-    uint8_t ring_buf[RING_BUF_MAX];
-    uint8_t spec_hdr[12u + SPEC_CHUNK_BINS];
-    uint8_t aud_frame[AUD_FRAME_BYTES];
-    char nmea_line[84];
-    struct pl_adc_sess *adc;
-    int16_t tx_ring[AUD_RING_PTS];
-    uint16_t tx_head, tx_tail;
     int16_t aud_pcm[AUD_FRAME_PTS];
-    uint8_t rx_adpcm_idx, aud_seq;
-    uint32_t cur_freq, tx_freq, rf_tx_freq, spec_start, spec_step, catch_prev_freq, catch_filter_tick;
-    uint32_t status_tick, ui_tick, tx_tick;
-    uint16_t rx_reg30, spec_total, spec_pos, cur_tone, rf_rx_tone, rf_tx_tone, ring_len, nmea_len, bk_mic_lvl;
-    uint8_t mode, cur_am, spk_on, tx_on, xport, spec_am, ble_chunk, rf_bw, rf_pwr, rf_rx_ttype, rf_tx_ttype;
-    uint8_t audio_en, audio_sq, audio_mask, rx_gain, tx_vol, dac_init, adc_err, peak_pct;
-    uint8_t catch_band, catch_uhf, ring_esc, rssi_db, noise, dirty, ui_force;
-    uint8_t local_mode, menu_down, nav_down;
-    uint32_t rx_pkts, tx_pkts, aprs_cnt;
+    int16_t tx_ring[AUD_RING_PTS];
 };
 
 static uint32_t get_u32(const uint8_t *p)
@@ -253,9 +253,10 @@ static void put_u16(uint8_t *p, uint16_t v)
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
 }
 
-static int tx_band_allowed(uint32_t f)
+static int tx_band_allowed(uint8_t r2, uint32_t f)
 {
-    return (f >= 14400000u && f <= 14800000u) || (f >= 43000000u && f <= 44000000u);
+    uint32_t max_2m = r2 ? 14800000u : 14600000u;
+    return (f >= 14400000u && f <= max_2m) || (f >= 43000000u && f <= 44000000u);
 }
 
 static uint32_t clamp_rx(uint32_t f)
@@ -373,7 +374,7 @@ static void tx_kiss_wire(struct pl_state *st, unsigned w);
 
 static void tx_kiss_wire(struct pl_state *st, unsigned w)
 {
-    if (!w || st->xport != XPORT_BLE) return;
+    if (!w || st->xport == XPORT_NONE) return;
     unsigned off = 0u;
     unsigned step = st->ble_chunk;
     while (off < w && PL_BLE_HANDLE && (pl_ble_cccd(KISS_CCCD_HANDLE) & 1u)) {
@@ -384,6 +385,7 @@ static void tx_kiss_wire(struct pl_state *st, unsigned w)
             h9_delay(1u);
             ++retries;
         }
+        if (retries >= 12u) return;
         off += chunk;
     }
     ++st->tx_pkts;
@@ -425,9 +427,9 @@ static void audio_rx_stop(struct pl_state *st)
     }
     R32(PL_ADC_MMIO) = (R32(PL_ADC_MMIO) & ~0xFF0F0F0Fu) | a->adc_mmio[0];
     for (unsigned i = 1u; i < 4u; ++i) R32(PL_ADC_MMIO + i * 4u) = a->adc_mmio[i];
-    for (unsigned i = 0u; i < sizeof analog_flds / sizeof analog_flds[0]; ++i) {
-        unsigned addr = PL_ANALOG_MMIO + analog_flds[i].off;
-        uint32_t mask = analog_flds[i].mmask;
+    for (unsigned i = 0u; i < sizeof analog_off; ++i) {
+        unsigned addr = PL_ANALOG_MMIO + analog_off[i];
+        uint32_t mask = analog_mask[i];
         R32(addr) = (R32(addr) & ~mask) | (a->analog[i] & mask);
     }
     st->adc = 0;
@@ -459,8 +461,8 @@ static void audio_rx_start(struct pl_state *st)
     for (unsigned i = 1u; i < 4u; ++i) a->adc_mmio[i] = R32(PL_ADC_MMIO + i * 4u);
     a->drv_state = PL_ADC_DRV->state;
     a->drv_input = PL_ADC_DRV->input;
-    for (unsigned i = 0u; i < sizeof analog_flds / sizeof analog_flds[0]; ++i) {
-        a->analog[i] = R32(PL_ANALOG_MMIO + analog_flds[i].off);
+    for (unsigned i = 0u; i < sizeof analog_off; ++i) {
+        a->analog[i] = R32(PL_ANALOG_MMIO + analog_off[i]);
     }
     pl_mic_open(&a->mic);
     pl_mic_rate(&a->mic, AUD_RATE);
@@ -540,6 +542,22 @@ static void ima_decode_to_tx(struct pl_state *st, const uint8_t *frame, unsigned
 static void send_hl(struct pl_state *st, uint8_t op, const uint8_t *body, unsigned blen);
 static void apply_audio_cfg(struct pl_state *st, uint8_t en, uint8_t spk);
 
+static unsigned rx_gate_open(struct pl_state *st)
+{
+    if (st->audio_sq && st->rssi_db < st->audio_sq) return 0u;
+    if (!st->rf_rx_ttype) return 1u;
+    if (st->cur_am) return 0u;
+    uint16_t t = observed_tone();
+    if (t == TONE_NONE) return 0u;
+    if (st->rf_rx_ttype == 1u) {
+        if (t & 0x8000u) return 0u;
+        unsigned d = t > st->rf_rx_tone ? t - st->rf_rx_tone : st->rf_rx_tone - t;
+        return d <= 8u;
+    }
+    if (!(t & 0x8000u)) return 0u;
+    return t == st->rf_rx_wire;
+}
+
 __attribute__((noinline))
 static void audio_rx_pump(struct pl_state *st)
 {
@@ -569,7 +587,9 @@ static void audio_rx_pump(struct pl_state *st)
         unsigned pct = (unsigned)((peak * 100) >> 15);
         st->peak_pct = pct > 100u ? 100u : (uint8_t)pct;
         st->dirty = 1u;
-        if (st->xport == XPORT_BLE && (st->audio_sq == 0u || st->rssi_db >= st->audio_sq)) {
+        st->rssi_db = (uint8_t)read_db();
+        st->sq_open = (uint8_t)rx_gate_open(st);
+        if (st->xport == XPORT_BLE && st->sq_open) {
             ima_encode_frame(st, st->aud_pcm, AUD_FRAME_PTS);
             send_hl(st, RSP_AUDIO_RX, st->aud_frame, AUD_FRAME_BYTES);
         }
@@ -596,27 +616,30 @@ static void audio_tx_pump(struct pl_state *st)
 
 static void send_audio_stat(struct pl_state *st)
 {
-    uint8_t sq = (st->audio_en && !st->tx_on && (!st->audio_sq || st->rssi_db >= st->audio_sq)) ? 8u : 0u;
-    uint8_t p[6] = {
+    uint8_t sq = (st->audio_en && !st->tx_on && st->sq_open) ? 8u : 0u;
+    uint16_t fill = (uint16_t)((st->tx_head - st->tx_tail) & (AUD_RING_PTS - 1u));
+    uint8_t tx_pct = (uint8_t)((fill * 100u) / AUD_RING_PTS);
+    uint8_t p[7] = {
         (uint8_t)((st->audio_en ? 1u : 0u) | (st->adc ? 2u : 0u) | ((st->tx_on && st->dac_init) ? 4u : 0u) | sq),
         st->adc_err,
         st->audio_mask,
         st->peak_pct,
         (uint8_t)st->bk_mic_lvl,
-        (uint8_t)(st->bk_mic_lvl >> 8)
+        (uint8_t)(st->bk_mic_lvl >> 8),
+        tx_pct
     };
-    send_hl(st, RSP_AUDIO_STAT, p, 6u);
+    send_hl(st, RSP_AUDIO_STAT, p, 7u);
 }
 
 static void send_kiss_frame(struct pl_state *st, uint8_t cmd, const uint8_t *data, unsigned len)
 {
-    if (st->xport == XPORT_NONE || len > H9_KISS_MAX_AX25) return;
-    tx_kiss_wire(st, encode_kiss_prefixed(st->wire, sizeof st->wire, cmd, 0, 0u, data, len));
+    if (len <= H9_KISS_MAX_AX25)
+        tx_kiss_wire(st, encode_kiss_prefixed(st->wire, sizeof st->wire, cmd, 0, 0u, data, len));
 }
 
 static void send_hl(struct pl_state *st, uint8_t op, const uint8_t *body, unsigned blen)
 {
-    if (st->xport == XPORT_NONE || blen + 3u > H9_KISS_MAX_HARDWARE) return;
+    if (blen + 3u > H9_KISS_MAX_HARDWARE) return;
     uint8_t hdr[3] = { 'H', 'L', op };
     tx_kiss_wire(st, encode_kiss_prefixed(st->wire, sizeof st->wire, H9_KISS_SET_HARDWARE, hdr, 3u, body, blen));
 }
@@ -624,7 +647,7 @@ static void send_hl(struct pl_state *st, uint8_t op, const uint8_t *body, unsign
 __attribute__((noinline))
 static void send_status(struct pl_state *st)
 {
-    uint8_t p[14];
+    uint8_t p[16];
     p[0] = 1u;
     p[1] = st->mode;
     put_u32(p + 2, st->cur_freq);
@@ -635,6 +658,7 @@ static void send_status(struct pl_state *st)
     put_u16(p + 10, st->cur_tone);
     p[12] = st->tx_on;
     p[13] = st->xport;
+    put_u16(p + 14, PL_BATT_CV);
     send_hl(st, RSP_STATUS, p, sizeof p);
 }
 
@@ -644,17 +668,16 @@ static void send_tx_ack(struct pl_state *st, uint8_t ok, uint8_t code)
     send_hl(st, RSP_TX_ACK, p, 2u);
 }
 
-__attribute__((noinline))
-static void set_audio(struct pl_state *st, unsigned on)
+static void set_audio_hw(struct pl_state *st, unsigned on)
 {
-    st->spk_on = on ? 1u : 0u;
+    uint8_t en = on ? 1u : 0u;
     if (st->mode == MODE_APRS) {
         pl_write_reg(0x30u, 0xBFF5u);
-        pl_speaker(st->spk_on);
+        pl_speaker(en);
         return;
     }
-    unsigned af_en = st->audio_en ? (!st->tx_on && st->mode == MODE_VFO) : st->spk_on;
-    unsigned spk_en = !st->audio_en && st->spk_on;
+    unsigned af_en = st->audio_en ? (!st->tx_on && st->mode == MODE_VFO) : en;
+    unsigned spk_en = !st->audio_en && en;
     if (af_en) pl_write_reg(0x47u, st->cur_am ? 0x6740u : 0x6140u);
     pl_write_reg(0x30u, af_en ? (unsigned)(st->rx_reg30 | 0x0200u) : st->rx_reg30);
     if (spk_en) {
@@ -670,27 +693,60 @@ static void set_audio(struct pl_state *st, unsigned on)
 }
 
 __attribute__((noinline))
-static void tune_vfo(struct pl_state *st, uint32_t freq, unsigned am, unsigned spk)
+static void set_audio(struct pl_state *st, unsigned on)
 {
-    freq = clamp_rx(freq);
-    st->cur_freq = freq;
-    st->cur_am = am ? 1u : 0u;
+    st->spk_on = on ? 1u : 0u;
+    set_audio_hw(st, st->spk_on);
+}
+
+__attribute__((noinline))
+static void apply_rf_regs(const struct pl_state *st, uint32_t rx_f, uint32_t tx_f, unsigned am)
+{
     if (PL_RF_ASLEEP) pl_wake();
-    PL_MOD = st->cur_am;
-    PL_FREQ = freq;
-    PL_RX_FREQ = freq;
-    PL_TX_FREQ = st->rf_tx_freq ? st->rf_tx_freq : freq;
-    PL_BAND = (uint8_t)(freq > 29999999u);
+    PL_MOD = am ? 1u : 0u;
+    PL_FREQ = rx_f;
+    PL_RX_FREQ = rx_f;
+    PL_TX_FREQ = tx_f;
+    PL_BAND = (uint8_t)((tx_f ? tx_f : rx_f) > 29999999u);
     PL_BW = st->rf_bw;
     PL_TX_POWER = st->rf_pwr;
     PL_RX_TONE = st->rf_rx_tone;
     PL_RX_TTYPE = st->rf_rx_ttype;
     PL_TX_TONE = st->rf_tx_tone;
     PL_TX_TTYPE = st->rf_tx_ttype;
+}
+
+static void tune_rf(struct pl_state *st, uint32_t rx_f, uint32_t tx_f, unsigned am)
+{
+    apply_rf_regs(st, rx_f, tx_f, am);
     pl_retune();
-    pl_filter(freq);
+    pl_filter(rx_f);
+    if (!st->rf_rx_ttype) pl_write_reg(0x51u, 0x0300u);
     st->rx_reg30 = (uint16_t)(pl_read_reg(0x30u) & ~0x0200u);
+}
+
+__attribute__((noinline))
+static void tune_vfo(struct pl_state *st, uint32_t freq, unsigned am, unsigned spk)
+{
+    freq = clamp_rx(freq);
+    st->cur_freq = freq;
+    st->cur_am = am ? 1u : 0u;
+    tune_rf(st, freq, st->rf_tx_freq ? st->rf_tx_freq : freq, st->cur_am);
     set_audio(st, spk);
+}
+
+__attribute__((noinline))
+static void resume_vfo(struct pl_state *st)
+{
+    st->mode = MODE_VFO;
+    tune_vfo(st, st->cur_freq, st->cur_am, st->spk_on);
+    if (st->audio_en) audio_rx_start(st);
+}
+
+static void enter_spec_band(struct pl_state *st, uint32_t freq)
+{
+    tune_rf(st, freq, freq, st->spec_am);
+    st->spec_uhf = (uint8_t)(freq > 29999999u);
 }
 
 static void tune_aprs(struct pl_state *st, uint32_t freq, unsigned spk)
@@ -705,9 +761,9 @@ static void tune_aprs(struct pl_state *st, uint32_t freq, unsigned spk)
 static void tune_spec_raw(struct pl_state *st, uint32_t freq)
 {
     int16_t trim = (freq > 29999999u) ? PL_TRIM_UHF : PL_TRIM_VHF;
-    int64_t adj = (int64_t)freq + (int32_t)(trim / 10);
-    if (adj < (int64_t)MIN_RX) adj = MIN_RX;
-    if (adj > (int64_t)MAX_RX) adj = MAX_RX;
+    int32_t adj = (int32_t)freq + (int32_t)(trim / 10);
+    if (adj < (int32_t)MIN_RX) adj = MIN_RX;
+    if (adj > (int32_t)MAX_RX) adj = MAX_RX;
     uint32_t f = (uint32_t)adj;
     pl_write_reg(0x38u, (unsigned)(f & 0xFFFFu));
     pl_write_reg(0x39u, (unsigned)((f >> 16) & 0xFFFFu));
@@ -727,16 +783,21 @@ static void stop_ptt_if_active(struct pl_state *st)
     st->tx_head = st->tx_tail = 0u;
     pl_bt_int_mic(st->saved.bt_mic);
     h9_led(0u);
-    tune_vfo(st, st->cur_freq, st->cur_am, st->spk_on);
-    if (st->audio_en && st->mode == MODE_VFO) audio_rx_start(st);
+    if (st->mode == MODE_VFO) resume_vfo(st);
+    else tune_vfo(st, st->cur_freq, st->cur_am, st->spk_on);
     send_tx_ack(st, 1u, 3u);
     st->dirty = 1u;
+}
+
+static void set_tx_vol(uint8_t vol)
+{
+    for (unsigned s = 0u; s <= 4u; ++s) pl_audio_vol(s, vol);
 }
 
 static void start_catch(struct pl_state *st, unsigned band)
 {
     stop_ptt_if_active(st);
-    set_audio(st, 0u);
+    set_audio_hw(st, 0u);
     st->mode = MODE_CATCH;
     st->catch_band = (uint8_t)(band <= 2u ? band : 0u);
     st->catch_uhf = (st->catch_band == 2u) ? 1u : 0u;
@@ -763,6 +824,7 @@ static void restore_radio(const struct saved_radio *s)
 {
     pl_bt_int_mic(s->bt_mic);
     pl_speaker(0u);
+    pl_write_reg(0x32u, 0x0244u);
     pl_write_reg(0x30u, 0xBDF5u);
     while (pl_read_reg(0x30u) & TX_ON) h9_delay(10u);
     pl_refresh();
@@ -844,18 +906,20 @@ static void handle_command(struct pl_state *st)
     const struct h9_kiss_frame *f = &st->rx_frame;
     if (f->command == H9_KISS_DATA) {
         stop_ptt_if_active(st);
-        if (f->length < H9_KISS_MIN_AX25 || !tx_band_allowed(st->cur_freq)) {
+        if (st->mode == MODE_CATCH) pl_write_reg(0x32u, 0x0244u);
+        if (f->length < H9_KISS_MIN_AX25 || !tx_band_allowed(st->tx_region, st->cur_freq)) {
             send_tx_ack(st, 0u, 1u);
             return;
         }
-        unsigned klen = encode_kiss_prefixed(st->wire, H9_KISS_MODEM_BURST, 0x00u, 0, 0u, f->payload, f->length);
+        unsigned cap = H9_KISS_MODEM_BURST < sizeof st->wire ? H9_KISS_MODEM_BURST : sizeof st->wire;
+        unsigned klen = encode_kiss_prefixed(st->wire, cap, 0x00u, 0, 0u, f->payload, f->length);
         if (!klen) {
             send_tx_ack(st, 0u, 4u);
             return;
         }
         uint8_t p_skip = PL_SKIP_RELOAD, p_shift = PL_SHIFT_MODE, p_talk = PL_TALKAROUND;
         uint32_t ftx = st->cur_freq;
-        set_audio(st, 0u);
+        set_audio_hw(st, 0u);
         PL_SKIP_RELOAD = 1u;
         PL_SHIFT_MODE = 0u;
         PL_TALKAROUND = 0u;
@@ -882,19 +946,29 @@ static void handle_command(struct pl_state *st)
     uint8_t op = f->payload[2];
     const uint8_t *b = f->payload + 3u;
     unsigned blen = f->length - 3u;
+    if (st->mode == MODE_CATCH && op >= CMD_TUNE && op <= CMD_VOICE_PTT && op != CMD_CATCH_START) {
+        pl_write_reg(0x32u, 0x0244u);
+    }
 
-    if (op == CMD_PING) {
-        send_status(st);
-    } else if (op == CMD_TUNE && blen >= 6u) {
+    uint8_t rep = 0u;
+    switch (op) {
+    case CMD_PING:
+        rep = 1u;
+        break;
+    case CMD_TUNE:
+        if (blen < 6u) break;
         stop_ptt_if_active(st);
-        st->mode = MODE_VFO;
-        tune_vfo(st, get_u32(b), b[4], b[5]);
-        if (st->audio_en) audio_rx_start(st);
-        send_status(st);
-    } else if (op == CMD_SPEC_START && blen >= 11u) {
+        st->cur_freq = clamp_rx(get_u32(b));
+        st->cur_am = b[4] ? 1u : 0u;
+        st->spk_on = b[5] ? 1u : 0u;
+        resume_vfo(st);
+        rep = 1u;
+        break;
+    case CMD_SPEC_START: {
+        if (blen < 11u) break;
         stop_ptt_if_active(st);
         audio_rx_stop(st);
-        set_audio(st, 0u);
+        set_audio_hw(st, 0u);
         st->spec_start = clamp_rx(get_u32(b));
         st->spec_step = get_u32(b + 4u);
         if (st->spec_step < 100u) st->spec_step = 100u;
@@ -905,54 +979,77 @@ static void handle_command(struct pl_state *st)
         st->spec_am = b[10] ? 1u : 0u;
         st->spec_pos = 0u;
         st->mode = MODE_SPEC;
-        tune_vfo(st, st->spec_start, st->spec_am, 0u);
+        enter_spec_band(st, st->spec_start);
         st->dirty = 1u;
-    } else if (op == CMD_SPEC_STOP) {
+        break;
+    }
+    case CMD_SPEC_STOP:
         if (st->mode == MODE_SPEC || st->mode == MODE_CATCH) {
-            st->mode = MODE_VFO;
-            tune_vfo(st, st->cur_freq, st->cur_am, st->spk_on);
-            if (st->audio_en) audio_rx_start(st);
-            send_status(st);
+            resume_vfo(st);
+            rep = 1u;
         }
-    } else if (op == CMD_APRS_MODE && blen >= 5u) {
+        break;
+    case CMD_APRS_MODE:
+        if (blen < 5u) break;
         stop_ptt_if_active(st);
         audio_rx_stop(st);
         st->mode = MODE_APRS;
         tune_aprs(st, get_u32(b), b[4]);
-        send_status(st);
-    } else if (op == CMD_CATCH_START && blen >= 1u) {
+        rep = 1u;
+        break;
+    case CMD_CATCH_START:
+        if (blen < 1u) break;
         audio_rx_stop(st);
         start_catch(st, b[0]);
-        send_status(st);
-    } else if (op == CMD_SET_AUDIO && blen >= 1u) {
+        rep = 1u;
+        break;
+    case CMD_SET_AUDIO:
+        if (blen < 1u) break;
         set_audio(st, b[0]);
-        send_status(st);
-    } else if (op == CMD_AUDIO_CFG && blen >= 6u) {
+        rep = 1u;
+        break;
+    case CMD_AUDIO_CFG: {
+        if (blen < 6u) break;
         uint8_t en = b[0] ? 1u : 0u;
         st->audio_sq = b[1];
-        uint8_t new_mask = b[2];
-        uint8_t new_gain = b[3] <= 15u ? b[3] : 8u;
+        st->audio_mask = b[2];
+        st->rx_gain = b[3] <= 15u ? b[3] : 8u;
         st->tx_vol = b[4] <= 30u ? b[4] : 24u;
-        st->dac_init = 0u;
         if (b[5] >= 20u && b[5] <= 180u) st->ble_chunk = b[5];
-        st->audio_mask = new_mask;
-        st->rx_gain = new_gain;
-        apply_audio_cfg(st, en, st->spk_on);
+        if (st->tx_on && !en) stop_ptt_if_active(st);
+        if (!st->tx_on) {
+            st->dac_init = 0u;
+            apply_audio_cfg(st, en, st->spk_on);
+        } else if (st->dac_init) {
+            set_tx_vol(st->tx_vol);
+        }
         send_status(st);
         send_audio_stat(st);
-    } else if (op == CMD_AUDIO_TX && blen > 4u) {
-        if (st->tx_on && st->audio_en) ima_decode_to_tx(st, b, blen);
-    } else if (op == CMD_RF_CFG && blen >= 10u) {
+        break;
+    }
+    case CMD_AUDIO_TX:
+        if (blen > 4u && st->tx_on && st->audio_en) {
+            st->tx_aud_tick = PL_TICK;
+            ima_decode_to_tx(st, b, blen);
+        }
+        break;
+    case CMD_RF_CFG: {
+        if (blen < 10u) break;
         st->rf_tx_freq = get_u32(b);
-        st->rf_rx_tone = decode_wire_tone(get_u16(b + 4u), &st->rf_rx_ttype);
+        uint16_t rw = get_u16(b + 4u);
+        st->rf_rx_wire = rw;
+        st->rf_rx_tone = decode_wire_tone(rw, &st->rf_rx_ttype);
         st->rf_tx_tone = decode_wire_tone(get_u16(b + 6u), &st->rf_tx_ttype);
         st->rf_bw = b[8] ? 1u : 0u;
         st->rf_pwr = b[9] <= 2u ? b[9] : 0u;
         if (st->mode == MODE_VFO && !st->tx_on) {
             tune_vfo(st, st->cur_freq, st->cur_am, st->spk_on);
         }
-        send_status(st);
-    } else if (op == CMD_CH_READ && blen >= 2u) {
+        rep = 1u;
+        break;
+    }
+    case CMD_CH_READ: {
+        if (blen < 2u) break;
         unsigned start_ch = b[0] >= 1u && b[0] <= 199u ? b[0] : 1u;
         unsigned cnt = b[1] >= 1u && b[1] <= 8u ? b[1] : 8u;
         uint8_t bmp[25];
@@ -969,28 +1066,28 @@ static void handle_command(struct pl_state *st)
                 }
             }
         }
-    } else if (op == CMD_VOICE_PTT && blen >= 5u) {
+        break;
+    }
+    case CMD_SET_REGION:
+        if (blen >= 1u) st->tx_region = b[0] ? 1u : 0u;
+        break;
+    case CMD_VOICE_PTT: {
+        if (blen < 5u) break;
         uint8_t on = b[0];
         uint32_t f10 = get_u32(b + 1u);
         if (!f10) f10 = st->rf_tx_freq ? st->rf_tx_freq : st->cur_freq;
         if (on) {
-            if (!tx_band_allowed(f10)) {
+            if (!tx_band_allowed(st->tx_region, f10)) {
                 send_tx_ack(st, 0u, 1u);
                 return;
             }
             if (!st->tx_on) {
+                uint8_t want_spk = st->spk_on;
                 audio_rx_stop(st);
                 st->mode = MODE_VFO;
-                tune_vfo(st, st->cur_freq, 0u, 0u);
-                PL_RX_FREQ = st->cur_freq;
-                PL_TX_FREQ = f10;
-                PL_BAND = (uint8_t)(f10 > 29999999u);
-                PL_BW = st->rf_bw;
-                PL_TX_POWER = st->rf_pwr;
-                PL_RX_TONE = st->rf_rx_tone;
-                PL_RX_TTYPE = st->rf_rx_ttype;
-                PL_TX_TONE = st->rf_tx_tone;
-                PL_TX_TTYPE = st->rf_tx_ttype;
+                tune_vfo(st, st->cur_freq, st->cur_am, 0u);
+                st->spk_on = want_spk;
+                apply_rf_regs(st, st->cur_freq, f10, 0u);
                 PL_SHIFT_MODE = 0u;
                 PL_OFFSET = 0u;
                 PL_TALKAROUND = 0u;
@@ -1000,7 +1097,7 @@ static void handle_command(struct pl_state *st)
                 pl_ptt_press();
                 PL_SKIP_RELOAD = p_skip;
                 if (st->audio_en) {
-                    for (unsigned s = 0u; s <= 4u; ++s) pl_audio_vol(s, st->tx_vol);
+                    set_tx_vol(st->tx_vol);
                     pl_dac_rate(PL_DAC_HANDLE, AUD_RATE);
                     pl_dac_start(PL_DAC_HANDLE);
                     st->dac_init = 1u;
@@ -1013,6 +1110,7 @@ static void handle_command(struct pl_state *st)
                 st->bk_mic_lvl = 0u;
                 st->tx_on = 1u;
                 st->tx_tick = PL_TICK;
+                st->tx_aud_tick = PL_TICK;
                 h9_led(1u);
             }
             send_tx_ack(st, 1u, 2u);
@@ -1020,7 +1118,12 @@ static void handle_command(struct pl_state *st)
             stop_ptt_if_active(st);
         }
         st->dirty = 1u;
+        break;
     }
+    default:
+        break;
+    }
+    if (rep) send_status(st);
 }
 
 static char *p_num(char *o, unsigned v, unsigned w)
@@ -1078,16 +1181,20 @@ static void draw_ui(const struct pl_state *st)
     *p_num(p, (unsigned)(disp_f % 100000u), 5u) = 0;
     gfx_text(UI_LEFT, 22u, buf, 9u, 2u, st->tx_on ? UI_DANGER : UI_TEXT, UI_BG);
 
-    const char *m = st->tx_on ? "TX " : &"IDLVFOSPCAPRCTH"[(st->mode % 5u) * 3u];
+    const char *m = st->tx_on ? "TX " : &"IDLVFOSPCAPRCTH"[(st->mode <= 4u ? st->mode : 0u) * 3u];
     buf[0] = m[0]; buf[1] = m[1]; buf[2] = m[2]; buf[3] = ' ';
-    buf[4] = st->cur_am ? 'A' : 'F'; buf[5] = 'M'; buf[6] = 0;
-    gfx_text(116u, 26u, buf, 6u, 1u, st->tx_on ? UI_DANGER : UI_HINT, UI_BG);
+    buf[4] = st->cur_am ? 'A' : 'F'; buf[5] = 'M';
+    buf[6] = (st->rf_tx_freq && st->rf_tx_freq != st->cur_freq)
+        ? (st->rf_tx_freq < st->cur_freq ? '-' : '+')
+        : (st->rf_tx_ttype ? 'T' : ' ');
+    buf[7] = 0;
+    gfx_text(114u, 26u, buf, 7u, 1u, st->tx_on ? UI_DANGER : UI_HINT, UI_BG);
 
     memset(buf, ' ', 24u);
     buf[24] = 0;
     p = p_kv(buf, 'R', st->rx_pkts);
     p = p_kv(p, 'T', st->tx_pkts);
-    p_kv(p, 'A', st->aprs_cnt);
+    p_kv(p, 'S', st->rssi_db);
     flush_row(buf, 46u, UI_OK);
 
     buf[0] = st->audio_en ? 'P' : (st->spk_on ? 'S' : 'O');
@@ -1099,6 +1206,7 @@ static void draw_ui(const struct pl_state *st)
 unsigned module_main(const struct h9_api *api, unsigned self)
 {
     (void)api; (void)self;
+    if (PL_RF_ASLEEP) pl_wake();
     if (pl_read_reg(0x30u) & TX_ON) return 0u;
 
     struct pl_state *st = pl_alloc(sizeof *st);
@@ -1163,9 +1271,16 @@ unsigned module_main(const struct h9_api *api, unsigned self)
             st->ui_force = 1u;
         }
 
-        if (st->tx_on && (uint32_t)(PL_TICK - st->tx_tick) >= TX_WATCHDOG_TICKS) {
-            stop_ptt_if_active(st);
-            st->ui_force = 1u;
+        if (st->tx_on) {
+            uint32_t elapsed = (uint32_t)(PL_TICK - st->tx_tick);
+            uint32_t max_t = (st->rf_pwr == 2u) ? 3000u : (st->rf_pwr == 1u) ? 6000u : 15000u;
+            unsigned expired = st->audio_en
+                ? (elapsed >= max_t || (uint32_t)(PL_TICK - st->tx_aud_tick) >= TX_AUDIO_IDLE_TICKS)
+                : (elapsed >= TX_WATCHDOG_TICKS);
+            if (expired) {
+                stop_ptt_if_active(st);
+                st->ui_force = 1u;
+            }
         }
 
         while (pop_kiss_in(st)) {
@@ -1180,10 +1295,13 @@ unsigned module_main(const struct h9_api *api, unsigned self)
         if (st->mode == MODE_SPEC && !st->tx_on && st->xport != XPORT_NONE) {
             unsigned batch = st->spec_total - st->spec_pos;
             if (batch > SPEC_CHUNK_BINS) batch = SPEC_CHUNK_BINS;
+            uint32_t f = st->spec_start + (uint32_t)st->spec_pos * st->spec_step;
             for (unsigned i = 0u; i < batch; ++i) {
-                uint32_t f = st->spec_start + (uint32_t)(st->spec_pos + i) * st->spec_step;
-                tune_spec_raw(st, f);
+                uint8_t f_uhf = (uint8_t)(f > 29999999u);
+                if (f_uhf != st->spec_uhf) enter_spec_band(st, f);
+                else tune_spec_raw(st, f);
                 st->spec_hdr[12u + i] = (uint8_t)read_db();
+                f += st->spec_step;
             }
             put_u16(st->spec_hdr, st->spec_pos);
             put_u16(st->spec_hdr + 2u, st->spec_total);
@@ -1192,6 +1310,7 @@ unsigned module_main(const struct h9_api *api, unsigned self)
             send_hl(st, RSP_SPEC_CHUNK, st->spec_hdr, 12u + batch);
             st->spec_pos = (uint16_t)(st->spec_pos + batch);
             if (st->spec_pos >= st->spec_total) st->spec_pos = 0u;
+            h9_delay(1u);
         } else if (st->mode == MODE_CATCH && !st->tx_on) {
             unsigned up = pl_read_reg(0x0Du);
             if (!(up & 0x8000u)) {
@@ -1240,8 +1359,8 @@ unsigned module_main(const struct h9_api *api, unsigned self)
                 st->noise = (uint8_t)(pl_read_reg(0x65u) & 0x7Fu);
                 if (st->tx_on) {
                     st->bk_mic_lvl = (uint16_t)(pl_read_reg(0x64u) & 0xFFFFu);
-                    st->dirty = 1u;
                 }
+                if (st->mode == MODE_VFO) st->dirty = 1u;
                 st->cur_tone = (!st->cur_am && st->mode == MODE_VFO && st->rssi_db >= 40u) ? observed_tone() : TONE_NONE;
             }
             if (st->xport != XPORT_NONE) {

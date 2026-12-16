@@ -33,6 +33,7 @@ object KissCodec {
     const val CMD_AUDIO_TX = 0x0A
     const val CMD_RF_CFG = 0x0B
     const val CMD_CH_READ = 0x0C
+    const val CMD_SET_REGION = 0x0D
 
     const val RSP_STATUS = 0x81
     const val RSP_SPEC_CHUNK = 0x83
@@ -95,7 +96,8 @@ object KissCodec {
             val toneRaw: Int,
             val toneLabel: String,
             val txOn: Boolean,
-            val xport: Int
+            val xport: Int,
+            val battCv: Int = 0
         ) : H9Event()
 
         data class SpecChunkEvent(
@@ -129,7 +131,8 @@ object KissCodec {
             val adcErr: Int,
             val adcMask: Int,
             val peakPct: Int,
-            val bkMicLevel: Int
+            val bkMicLevel: Int,
+            val txRingPct: Int = 0
         ) : H9Event() {
             val enabled: Boolean get() = (flags and 1) != 0
             val adcActive: Boolean get() = (flags and 2) != 0
@@ -229,8 +232,9 @@ object KissCodec {
         return out.toByteArray()
     }
 
-    fun isTxBandAllowed(freq10Hz: Long): Boolean =
-        (freq10Hz in 14_400_000L..14_800_000L) || (freq10Hz in 43_000_000L..44_000_000L)
+    fun isTxBandAllowed(freq10Hz: Long, region2: Boolean = false): Boolean =
+        (freq10Hz in 14_400_000L..(if (region2) 14_800_000L else 14_600_000L)) ||
+            (freq10Hz in 43_000_000L..44_000_000L)
 
     fun clampRx(freq10Hz: Long): Long = freq10Hz.coerceIn(MIN_RX_10HZ, MAX_RX_10HZ)
 
@@ -244,6 +248,10 @@ object KissCodec {
     }
 
     fun cmdPing(): ByteArray = hlCommand(CMD_PING, 0)
+
+    fun buildSetRegion(region2: Boolean): ByteArray = hlCommand(CMD_SET_REGION, 1) {
+        it.put(if (region2) 1 else 0)
+    }
 
     fun cmdTune(freq10: Long, am: Boolean, spk: Boolean): ByteArray = hlCommand(CMD_TUNE, 6) {
         it.putInt(clampRx(freq10).toInt())
@@ -446,8 +454,9 @@ object KissCodec {
                     val tone = bb.short.toInt() and 0xFFFF
                     val txOn = bb.get().toInt() != 0
                     val xport = bb.get().toInt() and 0xFF
+                    val battCv = if (bb.remaining() >= 2) (bb.short.toInt() and 0xFFFF) else 0
                     return H9Event.StatusEvent(
-                        ver, mode, freq10, am, spk, rssi, noise, tone, formatTone(tone), txOn, xport
+                        ver, mode, freq10, am, spk, rssi, noise, tone, formatTone(tone), txOn, xport, battCv
                     )
                 }
                 RSP_SPEC_CHUNK -> if (bb.remaining() >= 12) {
@@ -488,7 +497,8 @@ object KissCodec {
                     val adcMask = bb.get().toInt() and 0xFF
                     val peakPct = bb.get().toInt() and 0xFF
                     val bkMic = bb.short.toInt() and 0xFFFF
-                    return H9Event.AudioStatEvent(flags, adcErr, adcMask, peakPct, bkMic)
+                    val txRingPct = if (bb.remaining() >= 1) (bb.get().toInt() and 0xFF) else 0
+                    return H9Event.AudioStatEvent(flags, adcErr, adcMask, peakPct, bkMic, txRingPct)
                 }
                 RSP_CH_DATA -> if (bb.remaining() >= 25) {
                     val rec = ByteArray(25)

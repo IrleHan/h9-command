@@ -199,6 +199,7 @@ static void set_audio(unsigned on, uint16_t rx_reg30, unsigned am_mode)
 
 static void capture_radio(struct saved_radio *s)
 {
+    if (SCOPE_RF_ASLEEP) scope_wake();
     s->frequency = SCOPE_FREQ;
     s->mod = SCOPE_MOD;
     s->band = SCOPE_BAND;

@@ -40,6 +40,7 @@ class SimulatorEngine(
     @Volatile private var specStart10 = 14_400_000L
     @Volatile private var specStep10 = 2_500L
     @Volatile private var specBins = 120
+    @Volatile var txRegion2 = false
     @Volatile private var catchBand = 0
     @Volatile private var centerLat = 39.9208 // Ankara default; updated if Phone GPS moves
     @Volatile private var centerLon = 32.8541
@@ -142,7 +143,7 @@ class SimulatorEngine(
     fun handleCommand(rawKiss: ByteArray) {
         KissCodec.KissStreamFramer { cmd, payload ->
             if (cmd == KissCodec.CMD_DATA) {
-                if (!KissCodec.isTxBandAllowed(freq10)) {
+                if (!KissCodec.isTxBandAllowed(freq10, txRegion2)) {
                     onEvent(KissCodec.H9Event.TxAckEvent(false, 1))
                     return@KissStreamFramer
                 }
@@ -222,7 +223,7 @@ class SimulatorEngine(
                     KissCodec.CMD_VOICE_PTT -> if (payload.size >= 8) {
                         val on = payload[3].toInt() != 0
                         val f = le32(payload, 4).let { if (it == 0L) freq10 else it }
-                        if (on && !KissCodec.isTxBandAllowed(f)) {
+                        if (on && !KissCodec.isTxBandAllowed(f, txRegion2)) {
                             onEvent(KissCodec.H9Event.TxAckEvent(false, 1))
                         } else {
                             freq10 = f
@@ -277,6 +278,9 @@ class SimulatorEngine(
                             }
                         }
                     }
+                    KissCodec.CMD_SET_REGION -> if (payload.size >= 4) {
+                        txRegion2 = payload[3].toInt() != 0
+                    }
                 }
             }
         }.feed(rawKiss)
@@ -328,7 +332,7 @@ class SimulatorEngine(
             (if (audioEnabled && txOn) 4 else 0) or
             (if (sqOpen) 8 else 0)
         val mic = if (txOn && audioEnabled) (220 + (simTxFrames % 40) * 10) else 0
-        onEvent(KissCodec.H9Event.AudioStatEvent(flags, 0, audioMask, peakPct.coerceIn(0, 100), mic))
+        onEvent(KissCodec.H9Event.AudioStatEvent(flags, 0, audioMask, peakPct.coerceIn(0, 100), mic, if (txOn && audioEnabled) 25 else 0))
     }
 
     private fun step() {
@@ -398,7 +402,7 @@ class SimulatorEngine(
         val noise = ((110 - db) / 2).coerceIn(4, 65)
         onEvent(
             KissCodec.H9Event.StatusEvent(
-                1, mode, freq10, am, spk, db, noise, tone, KissCodec.formatTone(tone), txOn, 9
+                1, mode, freq10, am, spk, db, noise, tone, KissCodec.formatTone(tone), txOn, 9, 815
             )
         )
     }

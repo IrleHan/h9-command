@@ -1,0 +1,421 @@
+/* H9 Command v1.7.0 — Multi-Theme System (Dark Slate, 4x AMOLED, Daylight Light) */
+
+:root,
+html[data-theme="dark"] {
+  --bg: #080b10;
+  --topbar: #0b1018;
+  --card: #101622;
+  --card2: #172030;
+  --border: #233046;
+  --text: #eef3fb;
+  --muted: #8b9bb5;
+  --cyan: #00e5ff;
+  --green: #00e676;
+  --amber: #ffd60a;
+  --red: #ff3b5c;
+  --blue: #3b82f6;
+}
+
+html[data-theme="amoled-cyan"] {
+  --bg: #000000;
+  --topbar: #000000;
+  --card: #06090e;
+  --card2: #0d141f;
+  --border: #172536;
+  --text: #eef6ff;
+  --muted: #7f93ad;
+  --cyan: #00e5ff;
+  --green: #00e676;
+  --amber: #ffd60a;
+  --red: #ff3b5c;
+  --blue: #38bdf8;
+}
+
+html[data-theme="amoled-blue"] {
+  --bg: #000000;
+  --topbar: #000000;
+  --card: #050810;
+  --card2: #0c1426;
+  --border: #1b2c4d;
+  --text: #eef4ff;
+  --muted: #8297bd;
+  --cyan: #38bdf8;
+  --green: #22c55e;
+  --amber: #fbbf24;
+  --red: #f43f5e;
+  --blue: #3b82f6;
+}
+
+html[data-theme="amoled-red"] {
+  --bg: #000000;
+  --topbar: #000000;
+  --card: #0c0406;
+  --card2: #19090d;
+  --border: #3d121c;
+  --text: #ffe5ea;
+  --muted: #b87b86;
+  --cyan: #ff3b5c;
+  --green: #ff6b81;
+  --amber: #ff9f43;
+  --red: #ff1e42;
+  --blue: #e11d48;
+}
+
+html[data-theme="amoled-yellow"] {
+  --bg: #000000;
+  --topbar: #000000;
+  --card: #0b0903;
+  --card2: #171306;
+  --border: #382f0e;
+  --text: #fffbeb;
+  --muted: #b8aa7a;
+  --cyan: #ffd60a;
+  --green: #84cc16;
+  --amber: #fbbf24;
+  --red: #ff4757;
+  --blue: #f59e0b;
+}
+
+html[data-theme="light"] {
+  --bg: #f3f6fb;
+  --topbar: #ffffff;
+  --card: #ffffff;
+  --card2: #e8eef7;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --cyan: #0284c7;
+  --green: #15803d;
+  --amber: #b45309;
+  --red: #dc2626;
+  --blue: #2563eb;
+}
+
+/* Core layout surfaces wired to theme variables */
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+#topbar {
+  background: var(--topbar);
+  border-bottom-color: var(--border);
+  color: var(--text);
+}
+
+#tabbar {
+  background: var(--topbar);
+  border-top-color: var(--border);
+}
+
+#tabbar button {
+  color: var(--muted);
+}
+
+#tabbar button.active {
+  color: var(--cyan);
+  border-top: 2px solid var(--cyan);
+  background: color-mix(in srgb, var(--cyan) 9%, transparent);
+}
+
+.modal-card {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.drawer {
+  background: var(--topbar);
+  border-right-color: var(--border);
+  color: var(--text);
+}
+
+#map-canvas {
+  background: var(--bg);
+}
+
+input,
+select,
+textarea {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--cyan);
+}
+
+.ctrl-btn,
+.mini-btn,
+.step-btn {
+  background: var(--card2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.ctrl-btn.primary,
+.mini-btn.primary,
+.primary {
+  background: var(--cyan);
+  color: #041019;
+  border-color: var(--cyan);
+}
+
+.ctrl-btn.accent,
+.mini-btn.accent,
+.accent {
+  background: color-mix(in srgb, var(--blue) 20%, var(--card2));
+  border-color: var(--blue);
+  color: var(--text);
+}
+
+.ctrl-btn.danger,
+.mini-btn.danger,
+.danger {
+  background: color-mix(in srgb, var(--red) 20%, var(--card2));
+  border-color: var(--red);
+  color: var(--text);
+}
+
+.spec-info-row {
+  background: var(--topbar);
+  border-bottom-color: var(--border);
+  color: var(--cyan);
+}
+
+.spec-custom {
+  background: var(--card);
+  border-bottom-color: var(--border);
+}
+
+.meter-track,
+.chat-thread {
+  background: var(--bg);
+  border-color: var(--border);
+}
+
+#cv-spec,
+#cv-water {
+  background: var(--bg);
+}
+
+/* Pro Spectrum Control Bar */
+#spec-pro-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  background: var(--card2);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text);
+}
+
+#spec-pro-bar .mini-btn {
+  padding: 4px 8px;
+  font-size: 10px;
+}
+
+#spec-pro-bar .badge {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--cyan);
+}
+
+#spec-pro-bar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+/* Tactical Red / Yellow contrast refinements */
+html[data-theme="amoled-red"] .primary,
+html[data-theme="amoled-red"] .seg button.active,
+html[data-theme="amoled-red"] .fab.accent,
+html[data-theme="amoled-red"] .peer-pill.active,
+html[data-theme="amoled-red"] .peer-chip.active {
+  color: #ffffff;
+}
+
+html[data-theme="amoled-red"] .toast,
+html[data-theme="amoled-yellow"] .toast {
+  background: var(--card2);
+  color: var(--text);
+  border-color: var(--cyan);
+}
+
+/* Daylight High-Contrast (Light Theme) adjustments */
+html[data-theme="light"] #tabbar button.active {
+  color: var(--cyan);
+  border-top-color: var(--cyan);
+  background: rgba(2, 132, 199, 0.1);
+}
+
+html[data-theme="light"] .pill {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] #station-sheet,
+html[data-theme="light"] .sheet {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--text);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .toast {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: var(--cyan);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] .modal {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+html[data-theme="light"] .modal-card {
+  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .drawer-backdrop {
+  background: rgba(15, 23, 42, 0.42);
+}
+
+html[data-theme="light"] .drawer {
+  box-shadow: 8px 0 28px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] input,
+html[data-theme="light"] select,
+html[data-theme="light"] textarea {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+html[data-theme="light"] .ctrl-btn.primary,
+html[data-theme="light"] .mini-btn.primary,
+html[data-theme="light"] .primary,
+html[data-theme="light"] .seg button.active,
+html[data-theme="light"] .fab.accent,
+html[data-theme="light"] .peer-pill.active,
+html[data-theme="light"] .peer-chip.active {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: #ffffff;
+}
+
+html[data-theme="light"] .ctrl-btn.accent,
+html[data-theme="light"] .mini-btn.accent,
+html[data-theme="light"] .accent {
+  background: #dbeafe;
+  border-color: var(--blue);
+  color: #1e3a8a;
+}
+
+html[data-theme="light"] .ctrl-btn.danger,
+html[data-theme="light"] .mini-btn.danger,
+html[data-theme="light"] .danger {
+  background: #fee2e2;
+  border-color: var(--red);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .ptt-btn {
+  background: #fee2e2;
+  border-color: var(--red);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .ptt-btn.active {
+  background: var(--red);
+  color: #ffffff;
+}
+
+html[data-theme="light"] .ptt-btn:disabled {
+  background: var(--card2);
+  color: var(--muted);
+  border-color: var(--border);
+}
+
+html[data-theme="light"] .fab {
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--text);
+  border-color: var(--border);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .map-hint {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+html[data-theme="light"] .aprs-pin {
+  background: rgba(255, 255, 255, 0.95);
+  color: var(--text);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .aprs-pin.me {
+  background: #dcfce7;
+  color: #166534;
+  border-color: var(--green);
+}
+
+html[data-theme="light"] .aprs-pin.wx {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: var(--amber);
+}
+
+html[data-theme="light"] .aprs-pin.custom {
+  background: #fce7f3;
+  color: #9d174d;
+  border-color: #db2777;
+}
+
+html[data-theme="light"] .bubble.out {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .list-row.selected {
+  background: #e0f2fe;
+  border-color: var(--cyan);
+}
+
+html[data-theme="light"] .gps-ok {
+  color: var(--green);
+  border-color: #86efac;
+}
+
+html[data-theme="light"] .gps-wait {
+  color: var(--amber);
+  border-color: #fcd34d;
+}
+
+html[data-theme="light"] #cv-spec,
+html[data-theme="light"] #cv-water {
+  background: #0b1120;
+}

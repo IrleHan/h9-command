@@ -110,6 +110,7 @@ void hub_draw_tabs(unsigned cur)
 #ifdef HUB_WITH_HOME
 static void capture_radio(struct saved_radio *s)
 {
+    if (HUB_RF_ASLEEP) hub_wake();
     s->rx_freq = HUB_RX_FREQ;
     s->tx_freq = HUB_TX_FREQ;
     s->mod = HUB_MOD;
@@ -704,12 +705,19 @@ static int parse_ax25(const uint8_t *f, unsigned len)
 
     char type = (char)info[0];
     if (type == ':' && ilen >= 12u && info[10] == ':') {
+        unsigned alen = 9u;
+        while (alen > 0u && info[1u + alen - 1u] == ' ') --alen;
+        char addr[HUB_CALL];
+        for (unsigned i = 0u; i < alen && i < HUB_CALL - 1u; ++i) addr[i] = (char)info[1u + i];
+        addr[alen < HUB_CALL ? alen : HUB_CALL - 1u] = 0;
         const uint8_t *body = info + 11u;
         unsigned blen = ilen - 11u;
-        if (blen >= 4u && body[0] == 'a' && body[1] == 'c' && body[2] == 'k' && is_dig(body[3])) {
-            if (got_reply_ack(from, body + 3u, blen - 3u, 0)) return 1;
-        } else if (blen >= 4u && body[0] == 'r' && body[1] == 'e' && body[2] == 'j' && is_dig(body[3])) {
-            if (got_reply_ack(from, body + 3u, blen - 3u, 1)) return 1;
+        if (same_str(addr, H->cfg.call)) {
+            if (blen >= 4u && body[0] == 'a' && body[1] == 'c' && body[2] == 'k' && is_dig(body[3])) {
+                if (got_reply_ack(from, body + 3u, blen - 3u, 0)) return 1;
+            } else if (blen >= 4u && body[0] == 'r' && body[1] == 'e' && body[2] == 'j' && is_dig(body[3])) {
+                if (got_reply_ack(from, body + 3u, blen - 3u, 1)) return 1;
+            }
         }
         unsigned tlen = 0u;
         while (tlen < blen && body[tlen] != '{') ++tlen;

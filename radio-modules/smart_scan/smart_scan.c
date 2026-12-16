@@ -222,6 +222,7 @@ static void set_audio(unsigned on, uint16_t rx_reg30, unsigned am_mode)
 
 static void capture_radio(struct saved_radio *s)
 {
+    if (SCAN_RF_ASLEEP) scan_wake();
     s->frequency = SCAN_FREQ;
     s->mod = SCAN_MOD;
     s->band = SCAN_BAND;

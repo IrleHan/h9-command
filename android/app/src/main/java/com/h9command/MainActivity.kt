@@ -3,6 +3,7 @@ package com.h9command
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,9 +14,17 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
+import android.util.Base64
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -25,16 +34,21 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.sin
 
 class MainActivity : Activity() {
     companion object {
         private const val PREFS_NAME = "h9_command_prefs"
         private const val KEY_APP_STATE = "app_state_json"
         private const val KEY_ISS_TLE = "iss_cached_tle"
+        private const val KEY_TX_REGION2 = "tx_region2"
+        private const val KEY_VOL_PTT = "vol_ptt"
         private const val REQ_PERMS = 1001
         private const val REQ_MEDIA_PERMS = 1002
         private const val REQ_FILE_PICK = 1003
@@ -46,6 +60,7 @@ class MainActivity : Activity() {
     private lateinit var simulator: SimulatorEngine
     private lateinit var issTracker: IssTracker
     private lateinit var voiceAudio: VoiceAudioEngine
+    private lateinit var digitalTx: DigitalTxEngine
     private val aprsIs = AprsIsClient()
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -58,6 +73,9 @@ class MainActivity : Activity() {
     @Volatile private var audioRxGain = 4
     @Volatile private var audioTxVol = 24
     private var pttHeld = false
+    @Volatile private var txRegion2 = false
+    @Volatile private var volPttEnabled = false
+    @Volatile private var volPttDown = false
     private var lastFreq10 = 14_480_000L
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -68,6 +86,7 @@ class MainActivity : Activity() {
     private val solarBusy = AtomicBoolean(false)
     private val chSyncBusy = AtomicBoolean(false)
     private val chSyncCancelled = AtomicBoolean(false)
+    private val toneBurstBusy = AtomicBoolean(false)
 
     private var phoneLat = 0.0
     private var phoneLon = 0.0
@@ -105,11 +124,36 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.parseColor("#080B10")
         window.navigationBarColor = Color.parseColor("#080B10")
 
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        txRegion2 = prefs.getBoolean(KEY_TX_REGION2, false)
+        volPttEnabled = prefs.getBoolean(KEY_VOL_PTT, false)
         tileServer = TileCacheServer(this).apply { start() }
-        simulator = SimulatorEngine(::handleH9Event)
+        simulator = SimulatorEngine(::handleH9Event).apply { txRegion2 = this@MainActivity.txRegion2 }
         voiceAudio = VoiceAudioEngine { rxPct, txPct ->
             emitJs("audio_vu", JSONObject().put("rx", rxPct).put("tx", txPct))
         }
+        digitalTx = DigitalTxEngine(
+            sendKissFrame = ::sendCommandBytes,
+            sendAudioFrame = ::sendAudioFrameBool,
+            pauseVoiceRx = { if (phoneAudioOn) voiceAudio.pauseRx() },
+            resumeVoiceRx = { if (phoneAudioOn) voiceAudio.resumeRx() },
+            onStatusEvent = { st, kind, progress, elapsedSec, totalSec, msg ->
+                if (st == "idle" || st == "error" || st == "stopped") {
+                    pttHeld = false
+                    updateKeepScreenOn()
+                }
+                emitJs(
+                    "digital_tx",
+                    JSONObject()
+                        .put("state", st)
+                        .put("kind", kind)
+                        .put("progress", progress)
+                        .put("elapsedSec", elapsedSec)
+                        .put("totalSec", totalSec)
+                        .put("message", msg)
+                )
+            }
+        )
         issTracker = IssTracker(
             onTelemetry = { t ->
                 val trackArr = JSONArray()
@@ -160,16 +204,25 @@ class MainActivity : Activity() {
                 if (connected) {
                     simulator.stop()
                     activeTransport = "BLE"
+                    bleTransport.sendRaw(KissCodec.buildSetRegion(txRegion2))
+                    RadioSessionService.start(this, info)
                 } else if (activeTransport == "BLE") {
                     activeTransport = "OFFLINE"
+                    pttHeld = false
+                    volPttDown = false
+                    digitalTx.stop()
+                    voiceAudio.stopTx()
                     stopPhoneAudio()
+                    RadioSessionService.stop(this)
                 }
                 statusText = info
+                updateKeepScreenOn()
                 emitTransportState()
             },
             onMtuReady = { chunk ->
-                if (phoneAudioOn && activeTransport == "BLE") {
-                    sendCommandBytes(KissCodec.cmdAudioCfg(true, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
+                digitalTx.configureAudio(audioSq, audioRxGain, audioTxVol, chunk)
+                if (activeTransport == "BLE") {
+                    sendCommandBytes(KissCodec.cmdAudioCfg(phoneAudioOn, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
                 }
             }
         )
@@ -180,9 +233,9 @@ class MainActivity : Activity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
             @Suppress("DEPRECATION")
-            settings.allowFileAccessFromFileURLs = true
+            settings.allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
-            settings.allowUniversalAccessFromFileURLs = true
+            settings.allowUniversalAccessFromFileURLs = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
@@ -335,9 +388,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sendAudioFrameBool(bytes: ByteArray): Boolean {
+        if (activeTransport == "OFFLINE") return false
+        sendAudioBytes(bytes)
+        return true
+    }
+
+    private fun updateKeepScreenOn() {
+        val digActive = ::digitalTx.isInitialized &&
+            (digitalTx.state == DigitalTxEngine.State.TX || digitalTx.state == DigitalTxEngine.State.PAUSED)
+        val keep = activeTransport == "BLE" || phoneAudioOn || pttHeld || digActive
+        mainHandler.post {
+            if (isDestroyed || isFinishing) return@post
+            if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun stopPhoneAudio() {
         phoneAudioOn = false
         if (::voiceAudio.isInitialized) voiceAudio.shutdown()
+        updateKeepScreenOn()
     }
 
     private fun handleH9Event(ev: KissCodec.H9Event) {
@@ -358,6 +429,7 @@ class MainActivity : Activity() {
                         .put("toneLabel", ev.toneLabel)
                         .put("txOn", ev.txOn)
                         .put("xport", ev.xport)
+                        .put("battCv", ev.battCv)
                 )
             }
             is KissCodec.H9Event.SpecChunkEvent -> {
@@ -410,6 +482,7 @@ class MainActivity : Activity() {
                 if (phoneAudioOn) voiceAudio.feedRxFrame(ev.rawFrame)
             }
             is KissCodec.H9Event.AudioStatEvent -> {
+                if (::digitalTx.isInitialized) digitalTx.updateTxRingPct(ev.txRingPct)
                 emitJs(
                     "audio_stat",
                     JSONObject()
@@ -422,6 +495,7 @@ class MainActivity : Activity() {
                         .put("adcMask", ev.adcMask)
                         .put("peakPct", ev.peakPct)
                         .put("bkMicLevel", ev.bkMicLevel)
+                        .put("txRingPct", ev.txRingPct)
                 )
             }
             is KissCodec.H9Event.AprsFrameEvent -> {
@@ -495,15 +569,78 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        volPttDown = false
+        if (::digitalTx.isInitialized && digitalTx.state != DigitalTxEngine.State.IDLE) {
+            digitalTx.stop()
+        }
+        if (pttHeld) {
+            pttHeld = false
+            voiceAudio.stopTx()
+            runCatching { sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10)) }
+            if (phoneAudioOn) voiceAudio.resumeRx()
+            updateKeepScreenOn()
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (volPttEnabled && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.repeatCount == 0 && !volPttDown && activeTransport != "OFFLINE") {
+                val digBusy = ::digitalTx.isInitialized &&
+                    (digitalTx.state == DigitalTxEngine.State.TX || digitalTx.state == DigitalTxEngine.State.PAUSED)
+                if (!digBusy && KissCodec.isTxBandAllowed(lastFreq10, txRegion2)) {
+                    volPttDown = true
+                    pttHeld = true
+                    updateKeepScreenOn()
+                    if (phoneAudioOn) voiceAudio.pauseRx()
+                    sendCommandBytes(KissCodec.cmdVoicePtt(true, lastFreq10))
+                    if (phoneAudioOn) {
+                        voiceAudio.startTx { frame -> sendAudioBytes(KissCodec.cmdAudioTx(frame)) }
+                    }
+                    emitJs("vol_ptt", JSONObject().put("down", true))
+                } else {
+                    emitJs("vol_ptt", JSONObject().put("down", false).put("blocked", true))
+                }
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && (volPttDown || volPttEnabled)) {
+            if (volPttDown) {
+                volPttDown = false
+                pttHeld = false
+                voiceAudio.stopTx()
+                sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10))
+                if (phoneAudioOn) voiceAudio.resumeRx()
+                updateKeepScreenOn()
+                emitJs("vol_ptt", JSONObject().put("down", false))
+            }
+            if (volPttEnabled) return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     override fun onDestroy() {
         webReady = false
+        volPttDown = false
+        if (::digitalTx.isInitialized) digitalTx.stop()
+        RadioSessionService.stop(this)
         runCatching { pendingMediaReq?.deny() }
         pendingMediaReq = null
         runCatching { fileUploadCb?.onReceiveValue(null) }
         fileUploadCb = null
         mainHandler.removeCallbacksAndMessages(null)
         if (pttHeld) {
-            runCatching { sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10)) }
+            pttHeld = false
+            voiceAudio.stopTx()
+            runCatching {
+                sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10))
+                Thread.sleep(40L)
+            }
         }
         runCatching {
             val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -533,8 +670,65 @@ class MainActivity : Activity() {
                 .put("tileBaseUrl", "http://127.0.0.1:${tileServer.port}")
                 .put("transport", activeTransport)
                 .put("status", statusText)
+                .put("versionName", "1.8.0")
+                .put("txRegion2", txRegion2)
+                .put("volPtt", volPttEnabled)
                 .put("savedState", savedJson)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun setSystemBars(bgHex: String, lightIcons: Boolean) {
+            mainHandler.post {
+                if (isDestroyed || isFinishing) return@post
+                val col = runCatching { Color.parseColor(bgHex) }.getOrElse { Color.parseColor("#080B10") }
+                window.statusBarColor = col
+                window.navigationBarColor = col
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val ic = window.insetsController
+                    val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    ic?.setSystemBarsAppearance(if (lightIcons) mask else 0, mask)
+                } else {
+                    @Suppress("DEPRECATION")
+                    var flags = window.decorView.systemUiVisibility
+                    @Suppress("DEPRECATION")
+                    flags = if (lightIcons) {
+                        flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    } else {
+                        flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                    }
+                    @Suppress("DEPRECATION")
+                    window.decorView.systemUiVisibility = flags
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setTxRegion(region2: Boolean) {
+            txRegion2 = region2
+            simulator.txRegion2 = region2
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TX_REGION2, region2)
+                .apply()
+            if (activeTransport != "OFFLINE") {
+                sendCommandBytes(KissCodec.buildSetRegion(region2))
+            }
+        }
+
+        @JavascriptInterface
+        fun isTxBandAllowed(freq10: Long): Boolean = KissCodec.isTxBandAllowed(freq10, txRegion2)
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String): Boolean {
+            val uri = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            return runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
         }
 
         @JavascriptInterface
@@ -578,7 +772,17 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun disconnect() {
             chSyncCancelled.set(true)
-            if (pttHeld) sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10))
+            volPttDown = false
+            digitalTx.stop()
+            RadioSessionService.stop(this@MainActivity)
+            if (pttHeld) {
+                pttHeld = false
+                voiceAudio.stopTx()
+                runCatching {
+                    sendCommandBytes(KissCodec.cmdVoicePtt(false, lastFreq10))
+                    Thread.sleep(40L)
+                }
+            }
             stopPhoneAudio()
             bleTransport.disconnect()
             simulator.stop()
@@ -636,6 +840,7 @@ class MainActivity : Activity() {
                 phoneAudioOn = true
                 val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
                 sendCommandBytes(KissCodec.cmdAudioCfg(true, audioSq, audioMask, audioRxGain, audioTxVol, chunk))
+                updateKeepScreenOn()
                 return true
             } else {
                 stopPhoneAudio()
@@ -648,9 +853,10 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun voicePtt(on: Boolean, freq10: Long): Boolean {
             val f = if (freq10 > 0L) freq10 else lastFreq10
-            if (on && !KissCodec.isTxBandAllowed(f)) return false
+            if (on && !KissCodec.isTxBandAllowed(f, txRegion2)) return false
             if (on && activeTransport == "OFFLINE") return false
             pttHeld = on
+            updateKeepScreenOn()
             if (on) {
                 if (phoneAudioOn) voiceAudio.pauseRx()
                 sendCommandBytes(KissCodec.cmdVoicePtt(true, f))
@@ -662,6 +868,78 @@ class MainActivity : Activity() {
                 sendCommandBytes(KissCodec.cmdVoicePtt(false, f))
                 if (phoneAudioOn) voiceAudio.resumeRx()
             }
+            return true
+        }
+
+        @JavascriptInterface
+        fun haptic(kind: Int) {
+            mainHandler.post {
+                if (!::webView.isInitialized || isDestroyed || isFinishing) return@post
+                val code = if (kind == 1) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.KEYBOARD_TAP
+                webView.performHapticFeedback(code)
+            }
+        }
+
+        @JavascriptInterface
+        fun sendToneBurst(freq10: Long, toneHz: Int, durationMs: Int): Boolean {
+            val f = if (freq10 > 0L) freq10 else lastFreq10
+            if (activeTransport == "OFFLINE" || !KissCodec.isTxBandAllowed(f, txRegion2)) return false
+            if (!toneBurstBusy.compareAndSet(false, true)) return false
+            val hz = toneHz.coerceIn(300, 3000)
+            val dur = durationMs.coerceIn(100, 1500)
+            Thread({
+                val wasAudioOn = phoneAudioOn
+                val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
+                try {
+                    if (!wasAudioOn) {
+                        sendCommandBytes(KissCodec.cmdAudioCfg(true, audioSq, 0, audioRxGain, audioTxVol, chunk))
+                        Thread.sleep(60L)
+                    } else {
+                        voiceAudio.pauseRx()
+                    }
+                    pttHeld = true
+                    updateKeepScreenOn()
+                    sendCommandBytes(KissCodec.cmdVoicePtt(true, f))
+                    Thread.sleep(80L)
+                    val frames = (dur + 19) / 20
+                    val pcm = ShortArray(ImaAdpcm.FRAME_SAMPLES)
+                    var phase = 0.0
+                    val inc = 2.0 * PI * hz / ImaAdpcm.SAMPLE_RATE
+                    var seq = 0
+                    var stepIdx = 0
+                    val startNs = System.nanoTime()
+                    for (fr in 0 until frames) {
+                        if (activeTransport == "OFFLINE") break
+                        for (i in pcm.indices) {
+                            pcm[i] = (sin(phase) * 14000.0).toInt().toShort()
+                            phase += inc
+                            if (phase >= 2.0 * PI) phase -= 2.0 * PI
+                        }
+                        val (encoded, nextIdx) = ImaAdpcm.encodeFrame(pcm, seq, stepIdx)
+                        seq = (seq + 1) and 0xFF
+                        stepIdx = nextIdx
+                        sendAudioBytes(KissCodec.cmdAudioTx(encoded))
+                        val targetNs = startNs + (fr + 1L) * 20_000_000L
+                        val remMs = (targetNs - System.nanoTime()) / 1_000_000L
+                        if (remMs > 0L) Thread.sleep(remMs)
+                    }
+                    sendCommandBytes(KissCodec.cmdVoicePtt(false, f))
+                } catch (_: InterruptedException) {
+                    runCatching { sendCommandBytes(KissCodec.cmdVoicePtt(false, f)) }
+                } finally {
+                    pttHeld = false
+                    updateKeepScreenOn()
+                    if (!wasAudioOn) {
+                        runCatching { Thread.sleep(60L) }
+                        if (activeTransport != "OFFLINE") {
+                            sendCommandBytes(KissCodec.cmdAudioCfg(false, audioSq, 0, audioRxGain, audioTxVol, chunk))
+                        }
+                    } else if (phoneAudioOn) {
+                        voiceAudio.resumeRx()
+                    }
+                    toneBurstBusy.set(false)
+                }
+            }, "H9-ToneBurst").start()
             return true
         }
 
@@ -718,7 +996,9 @@ class MainActivity : Activity() {
             if (doRf) {
                 when {
                     activeTransport == "OFFLINE" -> rfErr = "Radio offline"
-                    !KissCodec.isTxBandAllowed(freq10) -> rfErr = "TX blocked outside 144-148 / 430-440 MHz"
+                    !KissCodec.isTxBandAllowed(freq10, txRegion2) -> rfErr =
+                        if (txRegion2) "TX blocked outside 144-148 / 430-440 MHz"
+                        else "TX blocked outside 144-146 / 430-440 MHz"
                     else -> {
                         val ax = KissCodec.encodeAx25(src, "APH901", path, info)
                         if (ax == null) {
@@ -949,6 +1229,109 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun stopDigitalTx() {
+            digitalTx.stop()
+            pttHeld = false
+            updateKeepScreenOn()
+        }
+
+        @JavascriptInterface
+        fun pauseDigitalTx() {
+            digitalTx.pause()
+        }
+
+        @JavascriptInterface
+        fun resumeDigitalTx() {
+            digitalTx.resume()
+        }
+
+        @JavascriptInterface
+        fun startSstvRfTx(
+            freq10: Long,
+            txToneRaw: Int,
+            narrow: Boolean,
+            power: Int,
+            mode: String,
+            width: Int,
+            height: Int,
+            rgbBase64: String
+        ): Boolean {
+            if (activeTransport == "OFFLINE") return false
+            val f = if (freq10 > 0L) freq10 else lastFreq10
+            val rgb = runCatching { Base64.decode(rgbBase64, Base64.DEFAULT) }.getOrNull() ?: return false
+            val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
+            digitalTx.configureAudio(audioSq, audioRxGain, audioTxVol, chunk)
+            val region = if (txRegion2) 2 else 1
+            val ok = digitalTx.startSstv(f, txToneRaw, narrow, power, mode, width, height, rgb, region)
+            if (ok) {
+                pttHeld = true
+                updateKeepScreenOn()
+            }
+            return ok
+        }
+
+        @JavascriptInterface
+        fun startMorseRfTx(
+            freq10: Long,
+            txToneRaw: Int,
+            narrow: Boolean,
+            power: Int,
+            text: String,
+            wpm: Int,
+            toneHz: Int
+        ): Boolean {
+            if (activeTransport == "OFFLINE") return false
+            val f = if (freq10 > 0L) freq10 else lastFreq10
+            val chunk = if (activeTransport == "BLE") bleTransport.negotiatedChunkSize() else 180
+            digitalTx.configureAudio(audioSq, audioRxGain, audioTxVol, chunk)
+            val region = if (txRegion2) 2 else 1
+            val ok = digitalTx.startMorse(f, txToneRaw, narrow, power, text, wpm, toneHz, region)
+            if (ok) {
+                pttHeld = true
+                updateKeepScreenOn()
+            }
+            return ok
+        }
+
+        @JavascriptInterface
+        fun setVolPtt(enabled: Boolean) {
+            volPttEnabled = enabled
+            if (!enabled) volPttDown = false
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_VOL_PTT, enabled)
+                .apply()
+        }
+
+        @JavascriptInterface
+        fun saveMediaFile(fileName: String, mimeType: String, base64Data: String): Boolean {
+            val bytes = runCatching { Base64.decode(base64Data, Base64.DEFAULT) }.getOrNull() ?: return false
+            val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "h9_export.bin" }
+            val safeMime = mimeType.ifBlank { "application/octet-stream" }
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/H9Command")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                    true
+                } else {
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    if (!dir.exists()) dir.mkdirs()
+                    File(dir, safeName).writeBytes(bytes)
+                    true
+                }
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
         fun cancelMapPrefetch() {
             tileServer.cancelPrefetch()
         }
@@ -1013,7 +1396,7 @@ class MainActivity : Activity() {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 6000
-                setRequestProperty("User-Agent", "H9Command/1.5.0")
+                setRequestProperty("User-Agent", "H9Command/1.6.1")
             }
             try {
                 if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null

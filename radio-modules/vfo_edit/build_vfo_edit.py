@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 from hashlib import sha256
-import os
 from pathlib import Path
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ML = Path(os.environ.get("H9_TOOLBOX", str(HERE.parents[1] / "h9toolbox"))) / "firmware-research" / "module-loader"
+ML = HERE.parents[1]
 COMMON = ML / "modules" / "common"
 ISA = ML.parent / "brick-breaker" / "tools" / "pi32v2-isa"
-CLANG = Path(os.environ.get("H9_CLANG", "clang"))
+CLANG = Path(r"C:\Users\furkan.akbulut\.gemini\antigravity\scratch\h9-toolchain\jieli-win\C$\JL\pi32\bin\clang.exe")
 
 sys.path.insert(0, str(ML))
 sys.path.insert(0, str(ISA))
@@ -29,8 +28,8 @@ def compile_c_win(source: Path, out: Path) -> Path:
         str(CLANG),
         *build.C_FLAGS,
         "-DH9_FLASH_HELPERS",
-        "-I", str(COMMON),
         "-I", str(ML),
+        "-I", str(COMMON),
         "-c", str(source),
         "-o", str(obj),
     ]

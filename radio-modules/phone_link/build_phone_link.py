@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Compile and package PHONE LINK as a standalone .h9mod module (API 5, 0x29F00)."""
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-import os; ML = Path(os.environ.get("H9_TOOLBOX", str(HERE.parents[1] / "h9toolbox"))) / "firmware-research" / "module-loader"
+ML = HERE.parents[1]
 COMMON = ML / "modules" / "common"
 ISA = ML.parent / "brick-breaker" / "tools" / "pi32v2-isa"
-CLANG = Path(os.environ.get("H9_CLANG", "clang"))
+CLANG = Path(r"C:\Users\furkan.akbulut\.gemini\antigravity\scratch\h9-toolchain\jieli-win\C$\JL\pi32\bin\clang.exe")
 
 sys.path.insert(0, str(ML))
 sys.path.insert(0, str(ISA))
@@ -19,7 +19,7 @@ import build  # noqa: E402
 from pi32v2isa import elf  # noqa: E402
 
 LOAD = build.LOAD          # 0x29F00
-MAX_BYTES = 0x1FE0         # 8160 B max (state allocated on stock heap)
+MAX_BYTES = 0x1FE0         # 8160 B (leaves 32 B for H9_REQUEST at 0x2BEE0)
 
 
 def compile_c_win(source: Path, out: Path) -> Path:
@@ -28,8 +28,8 @@ def compile_c_win(source: Path, out: Path) -> Path:
         str(CLANG),
         *build.C_FLAGS,
         "-DH9_FLASH_HELPERS",
-        "-I", str(COMMON),
         "-I", str(ML),
+        "-I", str(COMMON),
         "-c", str(source),
         "-o", str(obj),
     ]

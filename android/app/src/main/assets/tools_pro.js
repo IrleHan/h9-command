@@ -593,9 +593,10 @@
       <div class="card">
         <div class="card-head">
           <span>SSTV Transmit (Image &rarr; Audio)</span>
-          <select id="sstv-mode" style="width:125px;">
+          <select id="sstv-mode" style="width:140px;">
             <option value="robot36">Robot 36 (36s)</option>
             <option value="martin1">Martin M1 (114s)</option>
+            <option value="pd120">PD120 (126s)</option>
           </select>
         </div>
         <canvas id="cv-sstv-tx" width="320" height="240" style="width:100%; border-radius:8px; border:1px solid var(--border);"></canvas>
@@ -610,6 +611,8 @@
         </div>
         <div id="sstv-tx-status" class="mono small muted">Ready</div>
       </div>
+
+      ${window.H9SstvRfTx ? window.H9SstvRfTx.renderCardHtml() : ""}
 
       <div class="card">
         <div class="card-head">
@@ -636,13 +639,35 @@
     `);
 
     const txCv = App.$("cv-sstv-tx");
+    let txImgLoaded = null;
+    const drawFitImage = (img, cv) => {
+      const c = cv.getContext("2d");
+      c.fillStyle = "#04070b";
+      c.fillRect(0, 0, cv.width, cv.height);
+      const scale = Math.min(cv.width / Math.max(1, img.width), cv.height / Math.max(1, img.height));
+      const dw = img.width * scale;
+      const dh = img.height * scale;
+      c.drawImage(img, (cv.width - dw) / 2, (cv.height - dh) / 2, dw, dh);
+    };
     drawDefaultSstvCard(txCv);
 
     App.$("sstv-mode").onchange = () => {
-      txCv.height = App.$("sstv-mode").value === "martin1" ? 256 : 240;
+      const m = App.$("sstv-mode").value;
+      const dims = window.H9SstvRfTx ? window.H9SstvRfTx.modeDims(m) : { w: 320, h: m === "martin1" ? 256 : 240 };
+      txCv.width = dims.w;
+      txCv.height = dims.h;
+      if (txImgLoaded) drawFitImage(txImgLoaded, txCv);
+      else drawDefaultSstvCard(txCv);
+    };
+    window.H9SstvRfTx && window.H9SstvRfTx.bind(
+      () => App.$("cv-sstv-tx"),
+      () => App.$("sstv-mode").value,
+      () => App.$("cv-sstv-rx")
+    );
+    App.$("btn-sstv-card").onclick = () => {
+      txImgLoaded = null;
       drawDefaultSstvCard(txCv);
     };
-    App.$("btn-sstv-card").onclick = () => drawDefaultSstvCard(txCv);
     App.$("sstv-file").onchange = (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
@@ -650,7 +675,8 @@
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(imgUrl);
-        txCv.getContext("2d").drawImage(img, 0, 0, txCv.width, txCv.height);
+        txImgLoaded = img;
+        drawFitImage(img, txCv);
         App.toast("Image loaded into SSTV TX canvas");
       };
       img.onerror = () => URL.revokeObjectURL(imgUrl);
@@ -859,7 +885,8 @@
     App.$("btn-awf-toggle").onclick = async () => {
       if (wfRunning) {
         wfRunning = false;
-        stopMicLoops();
+        if (micRaf) { cancelAnimationFrame(micRaf); micRaf = 0; }
+        if (!mediaRec || mediaRec.state !== "recording") stopMicLoops();
         App.$("btn-awf-toggle").textContent = "START MIC";
         App.$("btn-awf-toggle").classList.remove("danger");
         return;
@@ -945,6 +972,7 @@
           voiceMemos.unshift({ name: `RX_${App.fmtFreq(App.state.radio.freq10).slice(0, 7)}_${time.replace(/:/g, "")}`, url: URL.createObjectURL(blob), durSec, time });
           drawMemos();
           if (App.$("rec-status")) App.$("rec-status").textContent = `Saved ${durSec}s audio memo`;
+          if (!wfRunning && Tools.getActiveTool() === "audiowf") stopMicLoops();
         };
         mediaRec.start();
         App.$("btn-rec-toggle").textContent = "STOP REC";
@@ -1029,7 +1057,17 @@
       </div>
     `);
 
-    App.$("btn-1750").onclick = () => playDualTone(1750, 0, 650);
+    App.$("btn-1750").onclick = () => {
+      if (App.state.transport !== "OFFLINE" && Native && Native.sendToneBurst) {
+        const tx10 = App.effectiveTxFreq10 ? App.effectiveTxFreq10() : App.state.radio.freq10;
+        if (!App.isTxSafe(tx10)) { App.toast("TX outside Ham band"); return; }
+        App.pushRfCfg && App.pushRfCfg();
+        if (Native.sendToneBurst(tx10, 1750, 800)) App.toast(`RF 1750 Hz burst on ${App.fmtFreq(tx10)}`);
+        else App.toast("Tone burst busy or blocked");
+      } else {
+        playDualTone(1750, 0, 800);
+      }
+    };
     App.$("dtmf-pad").querySelectorAll("[data-dk]").forEach((b) =>
       b.addEventListener("click", () => {
         const pair = dtmfFreqPair(b.dataset.dk);
@@ -1048,7 +1086,9 @@
         }
       });
     };
-    App.$("btn-dtmf-clr").onclick = () => { dtmfLog = []; App.$("dtmf-rx-out").textContent = "--"; };
+    App.$("btn-dtmf-clr").onclick = () => App.confirmAction("Clear decoded DTMF log?", () => {
+      dtmfLog = []; App.$("dtmf-rx-out").textContent = "--";
+    });
     App.$("btn-dtmf-rx").onclick = async () => {
       if (dtmfRxRunning) {
         stopMicLoops();

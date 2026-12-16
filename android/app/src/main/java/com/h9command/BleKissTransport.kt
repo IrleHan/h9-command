@@ -17,7 +17,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("MissingPermission")
@@ -44,11 +43,18 @@ class BleKissTransport(
     @Volatile private var scanning = false
     @Volatile private var connected = false
     @Volatile private var chunkSize = 20
-    private val writeQueue = ConcurrentLinkedQueue<ByteArray>()
+    private val queueLock = Any()
+    private val controlQueue = ArrayDeque<ArrayDeque<ByteArray>>()
+    private val audioQueue = ArrayDeque<ArrayDeque<ByteArray>>()
+    private var activeFrame = ArrayDeque<ByteArray>()
+    private var currentChunk: ByteArray? = null
+    private var chunkRetries = 0
     private val writing = AtomicBoolean(false)
     private val servicesRequested = AtomicBoolean(false)
     private val seen = mutableSetOf<String>()
     private val framerLock = Any()
+    @Volatile private var pendingConnectAddress: String? = null
+    @Volatile private var connectRetried = false
 
     private val framer = KissCodec.KissStreamFramer { cmd, payload ->
         onEvent(KissCodec.parseFrame(cmd, payload))
@@ -56,7 +62,13 @@ class BleKissTransport(
 
     private val stopScanRunnable = Runnable { stopScan() }
     private var mtuFallbackRunnable: Runnable? = null
+    private var connectRetryRunnable: Runnable? = null
+    private val retryWriteRunnable = Runnable { pumpWrite() }
     private val writeTimeoutRunnable = Runnable {
+        synchronized(queueLock) {
+            currentChunk = null
+            chunkRetries = 0
+        }
         if (writing.compareAndSet(true, false) && isConnected()) {
             pumpWrite()
         }
@@ -72,7 +84,8 @@ class BleKissTransport(
                 name.contains("TD-H9", ignoreCase = true) ||
                 name.contains("H9", ignoreCase = true) ||
                 name.contains("ODMASTER", ignoreCase = true)
-            if (hasService || seen.add(addr)) {
+            val added = synchronized(seen) { seen.add(addr) }
+            if (hasService || added) {
                 onScanDevice(name, addr, result.rssi, hasService)
             }
         }
@@ -83,7 +96,7 @@ class BleKissTransport(
         if (!ad.isEnabled) return false
         val scanner = ad.bluetoothLeScanner ?: return false
         stopScan()
-        seen.clear()
+        synchronized(seen) { seen.clear() }
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
@@ -112,6 +125,12 @@ class BleKissTransport(
     fun connect(address: String) {
         stopScan()
         disconnect()
+        pendingConnectAddress = address
+        connectRetried = false
+        connectInternal(address)
+    }
+
+    private fun connectInternal(address: String) {
         val dev = runCatching { adapter?.getRemoteDevice(address) }.getOrNull() ?: run {
             onState(false, "Invalid BLE address")
             return
@@ -121,7 +140,7 @@ class BleKissTransport(
         synchronized(framerLock) { framer.reset() }
         chunkSize = 20
         servicesRequested.set(false)
-        writeQueue.clear()
+        clearQueues()
         writing.set(false)
         try {
             gatt = dev.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -135,43 +154,87 @@ class BleKissTransport(
 
     fun sendRaw(bytes: ByteArray) {
         if (!isConnected() || writeChar == null) return
-        enqueueChunks(bytes)
-    }
-
-    fun sendAudioRaw(bytes: ByteArray) {
-        if (!isConnected() || writeChar == null) return
-        if (writeQueue.size > 10) return
-        enqueueChunks(bytes)
-    }
-
-    private fun enqueueChunks(bytes: ByteArray) {
-        var off = 0
-        val step = negotiatedChunkSize()
-        while (off < bytes.size) {
-            val end = (off + step).coerceAtMost(bytes.size)
-            writeQueue.add(bytes.copyOfRange(off, end))
-            off = end
+        val chunks = splitFrameChunks(bytes)
+        synchronized(queueLock) {
+            controlQueue.addLast(chunks)
         }
         pumpWrite()
     }
 
-    private fun pumpWrite(retriesLeft: Int = 1) {
+    fun sendAudioRaw(bytes: ByteArray) {
+        if (!isConnected() || writeChar == null) return
+        val chunks = splitFrameChunks(bytes)
+        synchronized(queueLock) {
+            if (audioQueue.size >= 8) audioQueue.removeFirst()
+            audioQueue.addLast(chunks)
+        }
+        pumpWrite()
+    }
+
+    private fun splitFrameChunks(bytes: ByteArray): ArrayDeque<ByteArray> {
+        val chunks = ArrayDeque<ByteArray>()
+        var off = 0
+        val step = negotiatedChunkSize()
+        while (off < bytes.size) {
+            val end = (off + step).coerceAtMost(bytes.size)
+            chunks.addLast(bytes.copyOfRange(off, end))
+            off = end
+        }
+        return chunks
+    }
+
+    private fun clearQueues() {
+        synchronized(queueLock) {
+            controlQueue.clear()
+            audioQueue.clear()
+            activeFrame.clear()
+            currentChunk = null
+            chunkRetries = 0
+        }
+    }
+
+    private fun pumpWrite() {
         val g = gatt ?: return
         val ch = writeChar ?: return
+        if (!isConnected()) return
         if (!writing.compareAndSet(false, true)) return
-        val next = writeQueue.poll()
+        val next = synchronized(queueLock) {
+            if (currentChunk == null) {
+                if (activeFrame.isEmpty()) {
+                    activeFrame = when {
+                        controlQueue.isNotEmpty() -> controlQueue.removeFirst()
+                        audioQueue.isNotEmpty() -> audioQueue.removeFirst()
+                        else -> ArrayDeque()
+                    }
+                }
+                currentChunk = if (activeFrame.isNotEmpty()) activeFrame.removeFirst() else null
+                chunkRetries = 0
+            }
+            currentChunk
+        }
         if (next == null) {
             writing.set(false)
             return
         }
+        mainHandler.removeCallbacks(writeTimeoutRunnable)
+        mainHandler.postDelayed(writeTimeoutRunnable, 250L)
         val ok = runCatching { writeCharBytes(g, ch, next) }.getOrDefault(false)
-        if (ok) {
+        if (!ok) {
             mainHandler.removeCallbacks(writeTimeoutRunnable)
-            mainHandler.postDelayed(writeTimeoutRunnable, 1500L)
-        } else {
+            val shouldRetry = synchronized(queueLock) {
+                if (chunkRetries < 6) {
+                    chunkRetries++
+                    true
+                } else {
+                    currentChunk = null
+                    chunkRetries = 0
+                    false
+                }
+            }
             writing.set(false)
-            if (retriesLeft > 0 && isConnected()) {
-                mainHandler.postDelayed({ pumpWrite(retriesLeft - 1) }, 40L)
+            if (isConnected()) {
+                if (shouldRetry) mainHandler.postDelayed(retryWriteRunnable, 10L)
+                else pumpWrite()
             }
         }
     }
@@ -205,8 +268,11 @@ class BleKissTransport(
 
     private fun cancelCallbacks() {
         mainHandler.removeCallbacks(writeTimeoutRunnable)
+        mainHandler.removeCallbacks(retryWriteRunnable)
         mtuFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         mtuFallbackRunnable = null
+        connectRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        connectRetryRunnable = null
     }
 
     private fun triggerDiscoverServices(g: BluetoothGatt) {
@@ -242,11 +308,20 @@ class BleKissTransport(
                 connected = false
                 writeChar = null
                 notifyChar = null
-                writeQueue.clear()
+                clearQueues()
                 writing.set(false)
                 runCatching { g.close() }
                 if (gatt === g) gatt = null
-                onState(false, "BLE disconnected ($status)")
+                val retryAddr = pendingConnectAddress
+                if (status == 133 && !connectRetried && retryAddr != null) {
+                    connectRetried = true
+                    val rr = Runnable { connectInternal(retryAddr) }
+                    connectRetryRunnable = rr
+                    mainHandler.postDelayed(rr, 400L)
+                } else {
+                    pendingConnectAddress = null
+                    onState(false, "BLE disconnected ($status)")
+                }
             }
         }
 
@@ -301,8 +376,22 @@ class BleKissTransport(
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             if (g !== gatt) return
             mainHandler.removeCallbacks(writeTimeoutRunnable)
+            val shouldRetry = synchronized(queueLock) {
+                if (status != BluetoothGatt.GATT_SUCCESS && chunkRetries < 6) {
+                    chunkRetries++
+                    true
+                } else {
+                    currentChunk = null
+                    chunkRetries = 0
+                    false
+                }
+            }
             writing.set(false)
-            if (!writeQueue.isEmpty()) pumpWrite()
+            if (shouldRetry && isConnected()) {
+                mainHandler.postDelayed(retryWriteRunnable, 10L)
+            } else if (isConnected()) {
+                pumpWrite()
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -322,11 +411,13 @@ class BleKissTransport(
     fun disconnect() {
         stopScan()
         cancelCallbacks()
+        pendingConnectAddress = null
+        connectRetried = false
         connected = false
         servicesRequested.set(false)
         writeChar = null
         notifyChar = null
-        writeQueue.clear()
+        clearQueues()
         writing.set(false)
         gatt?.let {
             gatt = null

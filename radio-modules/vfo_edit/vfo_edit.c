@@ -107,7 +107,7 @@ static uint16_t tone_by_index(unsigned idx)
 
 static unsigned index_of_tone(uint16_t t)
 {
-    if (t == TONE_NONE) return 0u;
+    if (!t || t == TONE_NONE) return 0u;
     for (unsigned i = 1u; i < TONE_COUNT; ++i) {
         if (tone_by_index(i) == t) return i;
     }
@@ -141,7 +141,7 @@ static char *p_freq(char *o, uint32_t f10)
 
 static void fmt_tone(char *o, uint16_t t)
 {
-    if (t == TONE_NONE) { p_str(o, "OFF"); return; }
+    if (!t || t == TONE_NONE) { p_str(o, "OFF"); return; }
     if (t & 0x8000u) {
         *o++ = 'D';
         *o++ = (char)('0' + ((t >> 8) & 7u));
@@ -184,7 +184,9 @@ static int load_vfo(struct vfo_cfg *v, unsigned side)
     uint32_t o = bcd_get(v->off_raw);
     v->offset = (o <= MAX_RX) ? o : 60000u;
     v->rx_tone = get_u16(v->raw + 8u);
+    if (!v->rx_tone) v->rx_tone = TONE_NONE;
     v->tx_tone = get_u16(v->raw + 10u);
+    if (!v->tx_tone) v->tx_tone = TONE_NONE;
     v->bcl = (v->raw[13] >> 2) & 1u;
     v->shift = v->raw[14] & 3u;
     if (v->shift > 2u) v->shift = 0u;
@@ -195,12 +197,18 @@ static int load_vfo(struct vfo_cfg *v, unsigned side)
     return 0;
 }
 
+static uint32_t calc_tx_freq(const struct vfo_cfg *v)
+{
+    uint32_t tx = v->freq;
+    if (v->shift == 1u && v->freq >= MIN_RX + v->offset) tx = v->freq - v->offset;
+    else if (v->shift == 2u && v->offset <= MAX_RX && v->freq + v->offset <= MAX_RX) tx = v->freq + v->offset;
+    return tx;
+}
+
 static int save_vfo(struct vfo_cfg *v)
 {
     if (VE_READY_SIG != 0x5AA5u || VE_RF_BUSY) return 2;
-    uint32_t tx = v->freq;
-    if (v->shift == 1u && v->offset <= v->freq) tx = v->freq - v->offset;
-    else if (v->shift == 2u && v->freq + v->offset <= MAX_RX) tx = v->freq + v->offset;
+    uint32_t tx = calc_tx_freq(v);
 
     bcd_put(v->raw, v->freq);
     bcd_put(v->raw + 4u, tx);
@@ -284,6 +292,7 @@ static uint32_t edit_mhz(struct h9_key_ramp *inp, const char *title, uint32_t cu
     char buf[16];
     gfx_fill(0u, 0u, H9_WIDTH, H9_HEIGHT, UI_BG);
     ui_title(title);
+    gfx_text(UI_LEFT, 74u, "EX: 1455=145.500 MHZ", 20u, 1u, UI_DIM, UI_BG);
     ui_footer("0-9 UP/DN MENU:OK BACK");
     for (;;) {
         gfx_fill(0u, 44u, H9_WIDTH, 22u, UI_BG);
@@ -292,12 +301,14 @@ static uint32_t edit_mhz(struct h9_key_ramp *inp, const char *title, uint32_t cu
         gfx_text(UI_LEFT, 48u, buf, 13u, 2u, UI_ACCENT, UI_BG);
         unsigned k = next_key(inp);
         if (k == H9_KEY_BACK) return cur;
+        if (digits && digits < 8u && (k == H9_KEY_MENU || k == H9_KEY_UP || k == H9_KEY_DOWN)) {
+            while (digits < 8u) { val *= 10u; ++digits; }
+            if (val < minv) val = minv;
+            if (val > maxv) val = maxv;
+        }
         if (k == H9_KEY_MENU) {
-            if (digits && digits < 8u) {
-                while (digits < 8u) { val *= 10u; ++digits; }
-            }
             if (val >= minv && val <= maxv) return val;
-            gfx_text(UI_LEFT, 82u, "OUT OF RANGE", 12u, 1u, UI_DANGER, UI_BG);
+            gfx_text(UI_LEFT, 90u, "OUT OF RANGE", 12u, 1u, UI_DANGER, UI_BG);
         } else if (k >= 2u && k <= 11u) {
             if (digits >= 8u) { digits = 0u; val = 0u; }
             val = (digits++ ? val * 10u : 0u) + (k - 2u);
@@ -306,6 +317,30 @@ static uint32_t edit_mhz(struct h9_key_ramp *inp, const char *title, uint32_t cu
         } else if (k == H9_KEY_DOWN && val >= minv + 1250u) {
             val -= 1250u; digits = 0u;
         }
+    }
+}
+
+static uint32_t edit_offset(struct h9_key_ramp *inp, uint32_t cur)
+{
+    static const uint32_t presets[5] = { 0u, 60000u, 160000u, 500000u, 760000u };
+    uint32_t val = cur;
+    char buf[16];
+    gfx_fill(0u, 0u, H9_WIDTH, H9_HEIGHT, UI_BG);
+    ui_title("TX OFFSET (MHZ)");
+    gfx_text(UI_LEFT, 74u, "1:0.0   2:0.6   3:1.6", 21u, 1u, UI_DIM, UI_BG);
+    gfx_text(UI_LEFT, 86u, "4:5.0   5:7.6   0:CUSTOM", 24u, 1u, UI_DIM, UI_BG);
+    ui_footer("UP/DN:50K MENU:OK BACK");
+    for (;;) {
+        p_freq(buf, val);
+        gfx_fill(0u, 40u, H9_WIDTH, 22u, UI_BG);
+        gfx_text(UI_LEFT, 44u, buf, 13u, 2u, UI_ACCENT, UI_BG);
+        unsigned k = next_key(inp);
+        if (k == H9_KEY_BACK) return cur;
+        if (k == H9_KEY_MENU) return val;
+        if (k == 2u /* H9_KEY_0 */) return edit_mhz(inp, "TX OFFSET (MHZ)", val, 0u, MAX_RX);
+        if (k >= 3u && k <= 7u /* H9_KEY_1..5 */) val = presets[k - 3u];
+        else if (k == H9_KEY_UP && val + 5000u <= MAX_RX) val += 5000u;
+        else if (k == H9_KEY_DOWN && val >= 5000u) val -= 5000u;
     }
 }
 
@@ -358,6 +393,13 @@ unsigned module_main(const struct h9_api *api, unsigned self)
             draw_row(top + r, 18u + r * 14u, (top + r) == sel, &v);
         }
         if (msg) gfx_text(UI_LEFT, 105u, msg, 26u, 1u, UI_OK, UI_BG);
+        else if (v.shift != 0u) {
+            uint32_t tx = calc_tx_freq(&v);
+            char pbuf[18];
+            pbuf[0] = 'T'; pbuf[1] = 'X'; pbuf[2] = ' ';
+            p_freq(pbuf + 3u, tx);
+            gfx_text(UI_LEFT, 105u, pbuf, 16u, 1u, UI_ACCENT, UI_BG);
+        }
         ui_footer("0:SAVE MENU:EDIT BACK");
 
         unsigned k = next_key(&inp);
@@ -375,7 +417,7 @@ unsigned module_main(const struct h9_api *api, unsigned self)
             else if (sel == R_WIDTH) v.width ^= 1u;
             else if (sel == R_POWER) v.power = (uint8_t)((v.power + 1u) % 3u);
             else if (sel == R_SHIFT) v.shift = (uint8_t)((v.shift + 1u) % 3u);
-            else if (sel == R_OFFSET) v.offset = edit_mhz(&inp, "TX OFFSET (MHZ)", v.offset, 0u, MAX_RX);
+            else if (sel == R_OFFSET) v.offset = edit_offset(&inp, v.offset);
             else if (sel == R_RX_TONE) v.rx_tone = edit_tone(&inp, "RX CTCSS / DCS", v.rx_tone, v.tx_tone);
             else if (sel == R_TX_TONE) v.tx_tone = edit_tone(&inp, "TX CTCSS / DCS", v.tx_tone, v.rx_tone);
             else if (sel == R_BCL) v.bcl ^= 1u;

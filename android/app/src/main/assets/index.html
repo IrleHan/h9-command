@@ -6,6 +6,7 @@
   <title>H9 Command</title>
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="themes.css" />
 </head>
 <body>
   <header id="topbar">
@@ -21,6 +22,7 @@
     </div>
     <div id="top-right">
       <span id="top-smeter" class="badge s-badge">S0</span>
+      <span id="top-batt" class="badge hidden"></span>
       <button id="btn-gps" class="badge gps-wait" type="button">GPS</button>
       <button id="btn-settings" class="icon-btn" type="button" title="Settings">&#9881;</button>
     </div>
@@ -82,6 +84,16 @@
         <span id="spec-tap-readout">Tap spectrum or waterfall to tune</span>
         <span id="spec-fps">0 sw/s</span>
       </div>
+      <div id="spec-pro-bar" class="spec-pro-bar">
+        <button id="btn-spec-panl" class="mini-btn" type="button" title="Pan Left">&laquo;</button>
+        <button id="btn-spec-zin" class="mini-btn" type="button" title="Zoom In">Z+</button>
+        <button id="btn-spec-zout" class="mini-btn" type="button" title="Zoom Out">Z-</button>
+        <button id="btn-spec-panr" class="mini-btn" type="button" title="Pan Right">&raquo;</button>
+        <button id="btn-spec-mka" class="mini-btn" type="button">M1</button>
+        <button id="btn-spec-mkb" class="mini-btn" type="button">M2</button>
+        <button id="btn-spec-save" class="mini-btn accent" type="button">+CH</button>
+        <span id="spec-delta-readout" class="mono small muted" style="margin-left:auto;"></span>
+      </div>
       <div class="spec-canvases">
         <canvas id="cv-spec"></canvas>
         <canvas id="cv-water"></canvas>
@@ -97,10 +109,13 @@
             <button data-rmode="vfo" class="active" type="button">VFO</button>
             <button data-rmode="ch" type="button">CHANNEL</button>
           </div>
-          <div id="ch-active-bar" class="row-actions hidden">
-            <button id="btn-ch-prev" class="mini-btn" type="button">&lt;</button>
-            <span id="ch-active-lbl" class="badge">CH --</span>
-            <button id="btn-ch-next" class="mini-btn" type="button">&gt;</button>
+          <div class="row-actions">
+            <button id="btn-radio-rev" class="mini-btn" type="button" title="Reverse RX/TX">REV</button>
+            <div id="ch-active-bar" class="row-actions hidden">
+              <button id="btn-ch-prev" class="mini-btn" type="button">&lt;</button>
+              <span id="ch-active-lbl" class="badge">CH --</span>
+              <button id="btn-ch-next" class="mini-btn" type="button">&gt;</button>
+            </div>
           </div>
         </div>
         <div class="vfo-row">
@@ -138,48 +153,54 @@
 
       <div class="card">
         <div class="card-head">
-          <span>RF Config (Repeater / Tone / Power)</span>
-          <button id="btn-rf-copy-tone" class="mini-btn" type="button">TX=RX TONE</button>
-        </div>
-        <div class="form-grid">
-          <label>Repeater Offset
-            <select id="rf-offset">
-              <option value="0">Simplex (0)</option>
-              <option value="-60000">-600 kHz (2m)</option>
-              <option value="60000">+600 kHz (2m)</option>
-              <option value="-760000">-7.6 MHz (70cm EU/TR)</option>
-              <option value="760000">+7.6 MHz</option>
-              <option value="-160000">-1.6 MHz</option>
-              <option value="160000">+1.6 MHz</option>
-              <option value="-500000">-5.0 MHz</option>
-              <option value="500000">+5.0 MHz</option>
-              <option value="custom">Custom TX MHz</option>
-            </select>
-          </label>
-          <label id="rf-custom-tx-wrap" class="hidden">Custom TX (MHz)
-            <input id="rf-custom-tx" type="number" step="0.005" min="18" max="600" value="145.000" />
-          </label>
-          <label>RX Tone
-            <select id="rf-rx-tone"></select>
-          </label>
-          <label>TX Tone
-            <select id="rf-tx-tone"></select>
-          </label>
-        </div>
-        <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+          <span>RF Config</span>
           <div class="row-actions">
-            <span class="small muted">BW</span>
-            <div class="seg small" id="rf-bw-seg">
-              <button data-bw="0" class="active" type="button">WIDE 25k</button>
-              <button data-bw="1" type="button">NARROW 12.5k</button>
-            </div>
+            <button id="btn-rf-burst" class="mini-btn accent" type="button">1750 Hz</button>
+            <button id="btn-rf-copy-tone" class="mini-btn" type="button">TX=RX TONE</button>
+            <button id="btn-rf-toggle" class="mini-btn" type="button">HIDE</button>
           </div>
-          <div class="row-actions">
-            <span class="small muted">PWR</span>
-            <div class="seg small" id="rf-pwr-seg">
-              <button data-pwr="0" class="active" type="button">LOW</button>
-              <button data-pwr="1" type="button">MID</button>
-              <button data-pwr="2" type="button">HIGH</button>
+        </div>
+        <div id="rf-cfg-body">
+          <div class="form-grid">
+            <label>Repeater Offset
+              <select id="rf-offset">
+                <option value="0">Simplex (0)</option>
+                <option value="-60000">-600 kHz (2m)</option>
+                <option value="60000">+600 kHz (2m)</option>
+                <option value="-760000">-7.6 MHz (70cm EU/TR)</option>
+                <option value="760000">+7.6 MHz</option>
+                <option value="-160000">-1.6 MHz</option>
+                <option value="160000">+1.6 MHz</option>
+                <option value="-500000">-5.0 MHz</option>
+                <option value="500000">+5.0 MHz</option>
+                <option value="custom">Custom TX MHz</option>
+              </select>
+            </label>
+            <label id="rf-custom-tx-wrap" class="hidden">Custom TX (MHz)
+              <input id="rf-custom-tx" type="number" step="0.005" min="18" max="600" value="145.000" />
+            </label>
+            <label>RX Tone
+              <select id="rf-rx-tone"></select>
+            </label>
+            <label>TX Tone
+              <select id="rf-tx-tone"></select>
+            </label>
+          </div>
+          <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+            <div class="row-actions">
+              <span class="small muted">BW</span>
+              <div class="seg small" id="rf-bw-seg">
+                <button data-bw="0" class="active" type="button">WIDE 25k</button>
+                <button data-bw="1" type="button">NARROW 12.5k</button>
+              </div>
+            </div>
+            <div class="row-actions">
+              <span class="small muted">PWR</span>
+              <div class="seg small" id="rf-pwr-seg">
+                <button data-pwr="0" class="active" type="button">LOW</button>
+                <button data-pwr="1" type="button">MID</button>
+                <button data-pwr="2" type="button">HIGH</button>
+              </div>
             </div>
           </div>
         </div>
@@ -199,19 +220,18 @@
           </div>
           <div class="meter-track"><div id="audio-vu-fill" class="meter-fill"></div></div>
         </div>
-        <div class="form-grid" style="margin-top:8px;">
-          <label>Audio Source Pin
-            <select id="audio-adc-mask">
-              <option value="0" selected>PC6 + PA0=0 (TD-H9 Silent RX)</option>
-            </select>
-          </label>
+        <div class="row-between" style="margin-top:4px;">
+          <span class="small muted mono">Route: PC6 + PA0=0 (Silent SPK)</span>
+          <button id="btn-audio-reset" class="mini-btn" type="button">RESET</button>
+        </div>
+        <div class="form-grid" style="margin-top:4px;">
           <label>Audio Squelch (<span id="audio-sq-lbl">0</span> dB)
             <input id="audio-sq" type="range" min="0" max="90" step="2" value="0" />
           </label>
           <label>RX Gain (<span id="audio-rx-gain-lbl">4</span> / 14)
             <input id="audio-rx-gain" type="range" min="0" max="14" step="1" value="4" />
           </label>
-          <label>TX DAC Vol (<span id="audio-tx-vol-lbl">24</span> / 30)
+          <label style="grid-column:span 2;">TX DAC Vol (<span id="audio-tx-vol-lbl">24</span> / 30)
             <input id="audio-tx-vol" type="range" min="0" max="30" step="1" value="24" />
           </label>
         </div>
@@ -246,6 +266,7 @@
           </div>
         </div>
         <div id="ch-sync-status" class="muted small">Tap SYNC RADIO to read TD-H9 channels 1..199, or switch to APP SAVED.</div>
+        <input id="ch-search" type="search" placeholder="Search channel name, number or MHz..." />
         <div id="channel-list" class="list-box"></div>
       </div>
     </section>
@@ -466,11 +487,13 @@
         <button class="icon-btn close-modal" type="button">&times;</button>
       </div>
       <div class="conn-actions">
+        <button id="btn-ble-reconnect" class="ctrl-btn primary full hidden" type="button">Reconnect Last TD-H9</button>
         <button id="btn-ble-scan" class="ctrl-btn primary full" type="button">Scan Bluetooth LE (TD-H9 KISS)</button>
         <button id="btn-is-rx-conn" class="ctrl-btn accent full" type="button">Live aprs.fi RX Feed (Internet)</button>
         <button id="btn-iss-conn" class="ctrl-btn accent full" type="button">Track ISS Live (Space Station)</button>
         <button id="btn-demo-start" class="ctrl-btn accent full" type="button">Start Live Demo Simulator (Turkey)</button>
         <button id="btn-disconn" class="ctrl-btn danger full" type="button">Disconnect</button>
+        <label class="inline-chk"><input id="chk-auto-reconn" type="checkbox" /> Auto-reconnect last TD-H9 on launch</label>
       </div>
       <div id="conn-status-info" class="muted small"></div>
       <div class="card-head" style="margin-top:10px;"><span>Nearby BLE Devices</span></div>
@@ -482,10 +505,31 @@
   <div id="modal-settings" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>Settings</h3>
+        <h3>Settings <span id="cfg-version" class="badge">v1.8.0</span></h3>
         <button class="icon-btn close-modal" type="button">&times;</button>
       </div>
       <div class="form-stack">
+        <div class="form-grid">
+          <label>Theme<select id="cfg-theme">
+            <option value="dark">Classic Dark Slate</option>
+            <option value="amoled-cyan">AMOLED Black + Cyan</option>
+            <option value="amoled-blue">AMOLED Black + Blue</option>
+            <option value="amoled-red">AMOLED Tactical Red</option>
+            <option value="amoled-yellow">AMOLED High-Vis Yellow</option>
+            <option value="light">Daylight High-Contrast</option>
+          </select></label>
+          <label>Language<select id="cfg-lang">
+            <option value="en">English (EN)</option>
+            <option value="tr">Türkçe (TR)</option>
+          </select></label>
+        </div>
+        <label>TX Amateur Band Region
+          <select id="cfg-tx-region">
+            <option value="r1">ITU Region 1 (TR/EU: 144-146 / 430-440 MHz)</option>
+            <option value="r2">ITU Region 2/3 (144-148 / 430-440 MHz)</option>
+          </select>
+        </label>
+        <label class="inline-chk"><input id="cfg-vol-ptt" type="checkbox" /> Hardware Volume-Down Key as PTT (when idle)</label>
         <label>My Callsign-SSID<input id="cfg-call" type="text" maxlength="9" placeholder="TA2TST-7" /></label>
         <label>Fixed Comment<input id="cfg-comment" type="text" maxlength="40" placeholder="TD-H9 H9 Command" /></label>
         <label>APRS Symbol
@@ -541,7 +585,7 @@
         </div>
         <div id="gps-card-phone" class="gps-card">
           <div class="row-between">
-            <strong>Phone GPS (Xiaomi)</strong>
+            <strong>Phone GPS</strong>
             <span id="gps-phone-badge" class="badge gps-wait">WAIT</span>
           </div>
           <div id="gps-phone-info" class="muted small mono">Waiting for phone location...</div>
@@ -591,6 +635,12 @@
   </div>
 
   <script src="vendor/leaflet.js"></script>
+  <script src="i18n.js"></script>
+  <script src="rf_session.js"></script>
+  <script src="spectrum_pro.js"></script>
+  <script src="rf_tx_panel.js"></script>
+  <script src="morse_studio.js"></script>
+  <script src="sstv_rf_tx.js"></script>
   <script src="app.js"></script>
   <script src="tools.js"></script>
   <script src="tools_pro.js"></script>
